@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.16
+// @version      0.3.17
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -652,7 +652,8 @@
         msg: ""
       };
     }
-    await sleep(configStore.otherParams.params[0].value);
+    const answerGap = Number(configStore.otherParams.params[0].value);
+    await sleep(Math.max(3, Number.isFinite(answerGap) && answerGap > 0 ? answerGap : 3));
     let result = await callDeepseekAPI(apiKey, baseUrl, model, question);
     // 429 退避重试：2s → 6s。原来固定 2s 只重试一次，连续答题时很容易继续撞限流
     for (let attempt = 0; attempt < 2 && result.code === 10003 && result.errorType === "rate_limit"; attempt += 1) {
@@ -7726,7 +7727,7 @@
             const jumpUrl = buildPointUrl(route, template);
             setTimeout(() => {
               location.href = jumpUrl;
-            }, 1500);
+            }, 3000);
             return true;
           }
           if (!Array.isArray(state.processed)) state.processed = [];
@@ -7772,7 +7773,7 @@
           const jumpUrl2 = buildPointUrl(route, template);
           setTimeout(() => {
             location.href = jumpUrl2;
-          }, 1500);
+          }, 3000);
           return true;
         }
         if (!masteryWarned.has(currentName)) {
@@ -8253,6 +8254,49 @@
   }, BOOTSTRAP_INTERVAL);
   // 平台接口抖动时会弹「网络错误，请稍后重试！」挡住页面。
   // 常见坑：提示关掉了但 .v-modal 遮罩还在，页面点不动，只能刷新。
+  // 记录失败请求，用于定位"网络错误"到底卡在哪个接口（控制台可查 __amoNetErrors）
+  const installNetworkErrorProbe = () => {
+    try {
+      const target = typeof _unsafeWindow !== "undefined" && _unsafeWindow ? _unsafeWindow : window;
+      const bucket = [];
+      target.__amoNetErrors = bucket;
+      const proto = target.XMLHttpRequest && target.XMLHttpRequest.prototype;
+      if (!proto || proto.__amoProbed) return;
+      proto.__amoProbed = true;
+      const origOpen = proto.open;
+      const origSend = proto.send;
+      proto.open = function (method, url) {
+        try {
+          this.__amoReqUrl = String(url || "");
+        } catch (error) {
+          /* ignore */
+        }
+        return origOpen.apply(this, arguments);
+      };
+      proto.send = function () {
+        const xhr = this;
+        try {
+          xhr.addEventListener("loadend", () => {
+            const status = xhr.status;
+            if (status === 0 || status >= 400) {
+              bucket.push({
+                url: String(xhr.__amoReqUrl || xhr.responseURL || "").split("?")[0],
+                status,
+                at: Date.now()
+              });
+              while (bucket.length > 20) bucket.shift();
+            }
+          });
+        } catch (error) {
+          /* ignore */
+        }
+        return origSend.apply(this, arguments);
+      };
+    } catch (error) {
+      /* ignore */
+    }
+  };
+  installNetworkErrorProbe();
   let netErrorStreak = 0;
   const dismissErrorPrompts = () => {
     let hitError = false;
