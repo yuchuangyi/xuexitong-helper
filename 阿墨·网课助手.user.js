@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.12
+// @version      0.3.13
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6312,6 +6312,21 @@
         }
         (input || optionElement).click();
       });
+      __publicField(this, "isCurrentAnswered", () => {
+        const root = document.querySelector(".questionContent");
+        if (!root) {
+          return false;
+        }
+        const checkboxes = Array.prototype.slice.call(root.querySelectorAll(".checkbox-views label.el-checkbox"));
+        if (checkboxes.length) {
+          return checkboxes.some((el) => String(el.className || "").indexOf("is-checked") !== -1);
+        }
+        const radios = Array.prototype.slice.call(root.querySelectorAll("ul.radio-view li"));
+        return radios.some((el) => {
+          const icon = el.querySelector("i.checkIcon");
+          return icon && String(icon.className || "").indexOf("checkedIcon") !== -1;
+        });
+      });
       __publicField(this, "fillQuestion", (question) => {
         if (question.type === "单选题" || question.type === "多选题") {
           question.answer.forEach((answer) => {
@@ -6368,6 +6383,29 @@
           await sleep(2);
           if (!this.goNext()) {
             this.addLog("已到最后一题", "primary");
+            // 最后一题没有「下一题」可点，缺少切题时的保存时机；
+            // 先确认选项真的选中了，没选中就重点，最多 4 轮
+            for (let retry = 0; retry < 4; retry += 1) {
+              await sleep(2);
+              if (this.isCurrentAnswered()) {
+                this.addLog("最后一题已选中，等待前端保存", "success");
+                break;
+              }
+              this.addLog(`最后一题选项未选中，重新点击（第 ${retry + 1} 次）`, "warning");
+              this.fillQuestion(question);
+            }
+            // 再点一次答题卡上该题的节点，触发一次切题以落库
+            try {
+              const cardNodes = document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal");
+              const selfNode = cardNodes[index + 1];
+              if (selfNode) {
+                selfNode.click();
+                this.addLog("已点击答题卡当前题，触发保存", "primary");
+              }
+            } catch (error) {
+              /* ignore */
+            }
+            await sleep(2);
             break;
           }
           await sleep(1);
@@ -6378,15 +6416,22 @@
           return;
         }
         await sleep(1);
-        const cardNodes = Array.prototype.slice.call(
-          document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal"),
-          1
-        );
-        const totalCount = cardNodes.length;
-        const doneCount = cardNodes.filter((node) => {
-          const cls = node.className || "";
-          return /(^|\s)answer(\s|$)/.test(cls) && !/no-answer/.test(cls);
-        }).length;
+        let totalCount = 0;
+        let doneCount = 0;
+        for (let round = 0; round < 8; round += 1) {
+          const cardNodes = Array.prototype.slice.call(
+            document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal"),
+            1
+          );
+          totalCount = cardNodes.length;
+          doneCount = cardNodes.filter((node) => {
+            const cls = node.className || "";
+            return /(^|\s)answer(\s|$)/.test(cls) && !/no-answer/.test(cls);
+          }).length;
+          if (totalCount === 0 || doneCount >= totalCount) break;
+          this.addLog(`答题卡 ${doneCount}/${totalCount}，等待前端保存（${round + 1}/8）`, "warning");
+          await sleep(1);
+        }
         const allDone = totalCount > 0 ? doneCount >= totalCount : (answered + skipped) > 0;
         if (totalCount > 0) {
           this.addLog(`答题卡 ${doneCount}/${totalCount} 已作答`, doneCount >= totalCount ? "success" : "warning");
