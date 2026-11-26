@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.15
+// @version      0.3.16
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6511,6 +6511,23 @@
     const logStore = useLogStore();
     logStore.clearLog();
     logStore.addLog("进入知识点详情页（/point/）", "primary");
+    const info = parsePointPath(location.pathname);
+    const state = getMasteryState();
+    const fromScript = !!(info && state.pending && state.pending === info.pointId);
+    const goBackLearn = async (reason) => {
+      if (!fromScript || !info) {
+        return false;
+      }
+      state.pending = null;
+      if (info.pointId && state.done.indexOf(info.pointId) === -1) {
+        state.done.push(info.pointId);
+      }
+      saveMasteryState(state);
+      logStore.addLog(`${reason}，返回学习页继续下一个知识点`, "success");
+      await sleep(2);
+      location.href = buildLearnUrl(info);
+      return true;
+    };
     let mastery = null;
     for (let i = 0; i < 20; i++) {
       mastery = readPointMastery();
@@ -6526,34 +6543,32 @@
     }
     logStore.addLog(`当前知识点掌握度：${mastery}%`, mastery >= 100 ? "success" : "warning");
     if (mastery >= 100) {
-      logStore.addLog("掌握度已达标，无需刷题", "success");
-      const info = parsePointPath(location.pathname);
-      const state = getMasteryState();
-      if (info && state.done.indexOf(info.pointId) === -1) {
-        state.done.push(info.pointId);
-      }
-      if (info && state.pending === info.pointId) {
-        state.pending = null;
-        saveMasteryState(state);
-        logStore.addLog("刷题完成，返回学习页继续下一个知识点", "success");
-        await sleep(2);
-        const backUrl = buildLearnUrl(info);
-        location.href = backUrl;
-        return;
-      }
-      saveMasteryState(state);
+      await goBackLearn("掌握度已达标");
+      return;
+    }
+    // 未达标：由本页负责重试计数，最多再进 2 次测试，避免无限循环
+    const pointKey = (info && info.pointId) || "";
+    const tried = Number((pointKey && state.tried[pointKey]) || 0);
+    if (fromScript && tried >= 2) {
+      await goBackLearn(`掌握度 ${mastery}%，已重试 ${tried} 次仍未达标`);
       return;
     }
     if (/建设中/.test(document.body.innerText || "")) {
       logStore.addLog("该知识点测试功能显示「建设中」，跳过", "warning");
+      await goBackLearn("测试功能未开放");
       return;
     }
     const link = findLeafByText(/查看作答记录/);
     if (!link) {
       logStore.addLog("未找到「查看作答记录与解析」入口，跳过", "warning");
+      await goBackLearn("无测试入口");
       return;
     }
-    logStore.addLog("掌握度未达标，进入作答记录准备重做", "primary");
+    if (pointKey) {
+      state.tried[pointKey] = tried + 1;
+      saveMasteryState(state);
+    }
+    logStore.addLog(`掌握度未达标，进入作答记录准备重做（第 ${tried + 1} 次）`, "primary");
     await sleep(1);
     link.click();
   };
