@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.13
+// @version      0.3.14
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6518,7 +6518,10 @@
       await sleep(1);
     }
     if (mastery === null) {
-      logStore.addLog("未读到掌握度，可能页面结构变化", "warning");
+      logStore.addLog("未读到掌握度，判断为页面未加载完成，自动刷新恢复", "warning");
+      guardedReload("point", () => {
+        logStore.addLog("已自动刷新 3 次仍未恢复，请手动刷新本页", "danger");
+      });
       return;
     }
     logStore.addLog(`当前知识点掌握度：${mastery}%`, mastery >= 100 ? "success" : "warning");
@@ -6534,7 +6537,8 @@
         saveMasteryState(state);
         logStore.addLog("刷题完成，返回学习页继续下一个知识点", "success");
         await sleep(2);
-        location.href = buildLearnUrl(info);
+        const backUrl = buildLearnUrl(info);
+        location.href = backUrl;
         return;
       }
       saveMasteryState(state);
@@ -6566,7 +6570,10 @@
       await sleep(1);
     }
     if (!btn) {
-      logStore.addLog("未找到「重新答题」按钮，请手动进入", "warning");
+      logStore.addLog("未找到「重新答题」按钮，判断为页面未加载完成，自动刷新恢复", "warning");
+      guardedReload("examPreview", () => {
+        logStore.addLog("已自动刷新 3 次仍未恢复，请手动刷新本页", "danger");
+      });
       return;
     }
     logStore.addLog("点击重新答题，进入测试页", "primary");
@@ -7701,7 +7708,10 @@
               `${currentName} 掌握度 ${mastery}%，跳转知识点详情刷题（第 ${tried + 1} 次）`,
               "warning"
             );
-            location.href = buildPointUrl(route, template);
+            const jumpUrl = buildPointUrl(route, template);
+            setTimeout(() => {
+              location.href = jumpUrl;
+            }, 1500);
             return true;
           }
           if (!Array.isArray(state.processed)) state.processed = [];
@@ -7744,7 +7754,10 @@
             `${currentName} 掌握度 ${mastery}%，跳转知识点详情刷题（第 ${tried + 1} 次）`,
             "warning"
           );
-          location.href = buildPointUrl(route, template);
+          const jumpUrl2 = buildPointUrl(route, template);
+          setTimeout(() => {
+            location.href = jumpUrl2;
+          }, 1500);
           return true;
         }
         if (!masteryWarned.has(currentName)) {
@@ -8223,5 +8236,42 @@
     clearInterval(timer);
     mountApp();
   }, BOOTSTRAP_INTERVAL);
+  // 平台接口抖动时会弹错误提示挡住页面，自动收掉；只处理带错误语义的文案
+  const dismissErrorPrompts = () => {
+    try {
+      const closers = document.querySelectorAll(".el-message--error .el-message__closeBtn");
+      for (const closer of closers) {
+        closer.click();
+      }
+      const boxes = document.querySelectorAll(".el-message-box, .el-dialog");
+      for (const box of boxes) {
+        const text = box.textContent || "";
+        if (!/错误|失败|网络|超时|异常|重试|请求/.test(text)) continue;
+        if (!/确定|重试|刷新|知道了|关闭/.test(text)) continue;
+        const buttons = box.querySelectorAll(".el-message-box__btns button, .el-dialog__footer button");
+        if (!buttons.length) continue;
+        buttons[buttons.length - 1].click();
+      }
+    } catch (error) {
+      /* ignore */
+    }
+  };
+  setInterval(dismissErrorPrompts, 3000);
+  // 页面加载失败的自救：同一页面最多自动重载 3 次
+  const guardedReload = (key, onGiveUp) => {
+    try {
+      const storeKey = "zhsGuardReload_" + key;
+      const count = Number(sessionStorage.getItem(storeKey) || "0");
+      if (count >= 3) {
+        if (typeof onGiveUp === "function") onGiveUp();
+        return false;
+      }
+      sessionStorage.setItem(storeKey, String(count + 1));
+      location.reload();
+      return true;
+    } catch (error) {
+      return false;
+    }
+  };
 
 })(Vue, Pinia, rxjs, md5, ElementPlus);
