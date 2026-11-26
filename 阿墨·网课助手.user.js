@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.6
+// @version      0.3.7
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6223,6 +6223,185 @@
       };
     }
   }
+  class ZhsReviewHandler extends BaseQuestionHandler {
+    constructor() {
+      super();
+      const logStore = useLogStore();
+      const questionStore = useQuestionStore();
+      this.addLog = logStore.addLog;
+      this.addQuestion = questionStore.addQuestion;
+      __publicField(this, "parseCurrent", () => {
+        const root = document.querySelector(".questionContent");
+        if (!root) {
+          return null;
+        }
+        const typeText = ((root.querySelector(".questionTitle .letterSortNum") || {}).innerText || "").trim();
+        const title = ((root.querySelector(".centent-pre pre.preStyle") || {}).innerText || "").trim();
+        if (!title) {
+          return null;
+        }
+        let type = "单选题";
+        if (/多选/.test(typeText)) {
+          type = "多选题";
+        } else if (/判断/.test(typeText)) {
+          type = "判断题";
+        } else if (/填空/.test(typeText)) {
+          type = "填空题";
+        } else if (/简答/.test(typeText)) {
+          type = "简答题";
+        }
+        const options = {};
+        const optionsText = {};
+        const checkboxes = root.querySelectorAll(".checkbox-views label.el-checkbox");
+        if (checkboxes.length) {
+          Array.prototype.forEach.call(checkboxes, (el) => {
+            const text = ((el.querySelector(".el-checkbox__label pre.preStyle") || {}).innerText || "").trim();
+            if (text) {
+              options[text] = el;
+              optionsText[text] = text;
+            }
+          });
+        } else {
+          const radios = root.querySelectorAll("ul.radio-view li");
+          Array.prototype.forEach.call(radios, (el) => {
+            const text = ((el.querySelector(".preStyle.stem") || {}).innerText || "").trim();
+            if (text) {
+              options[text] = el;
+              optionsText[text] = text;
+            }
+          });
+        }
+        return {
+          title,
+          type,
+          options,
+          optionsText,
+          element: root,
+          workType: "zhsReview",
+          refer: document.location.href,
+          answer: []
+        };
+      });
+      __publicField(this, "cardNode", (index) => {
+        const nodes = document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal");
+        return nodes[index + 1] || null;
+      });
+      __publicField(this, "isAnsweredOnCard", (index) => {
+        const node = this.cardNode(index);
+        if (!node) {
+          return false;
+        }
+        const cls = node.className || "";
+        return /(^|\s)answer(\s|$)/.test(cls) && !/no-answer/.test(cls);
+      });
+      __publicField(this, "goNext", () => {
+        const next = document.querySelector(".next-topic");
+        if (!next) {
+          return false;
+        }
+        if ((next.className || "").indexOf("noNext") !== -1) {
+          return false;
+        }
+        next.click();
+        return true;
+      });
+      __publicField(this, "clickOptionIfNeeded", (optionElement) => {
+        const input = optionElement.querySelector("input");
+        if (input && input.checked) {
+          return;
+        }
+        (input || optionElement).click();
+      });
+      __publicField(this, "fillQuestion", (question) => {
+        if (question.type === "单选题" || question.type === "多选题") {
+          question.answer.forEach((answer) => {
+            const optionElement = this.findMatchedOption(question.options, answer);
+            if (optionElement) {
+              this.clickOptionIfNeeded(optionElement);
+            }
+          });
+        } else if (question.type === "判断题") {
+          let expect = "true";
+          const first = question.answer[0] || "";
+          if (first.match(/(^|,)(正确|是|对|√|T|ri|right|true)(,|$)/)) {
+            expect = "true";
+          } else if (first.match(/(^|,)(错误|否|错|×|F|wr|wrong|false)(,|$)/)) {
+            expect = "false";
+          }
+          for (const key in question.options) {
+            if (this.normalizeJudgementText(key) === expect) {
+              this.clickOptionIfNeeded(question.options[key]);
+            }
+          }
+        } else if (question.type === "填空题" || question.type === "简答题") {
+          this.fillTextQuestion(question);
+        }
+      });
+      __publicField(this, "run", async () => {
+        const totalCards = document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal").length;
+        this.addLog(`答题卡检测到 ${Math.max(0, totalCards - 1)} 道题`, "primary");
+        let answered = 0;
+        let skipped = 0;
+        let failed = 0;
+        for (let index = 0; index < 80; index++) {
+          const question = this.parseCurrent();
+          if (!question) {
+            this.addLog(`第 ${index + 1} 题解析失败，停止`, "danger");
+            break;
+          }
+          if (this.isAnsweredOnCard(index)) {
+            skipped += 1;
+            this.addLog(`第 ${index + 1} 题已作答，跳过`, "warning");
+          } else {
+            const answerData = await getAnswer(question);
+            if (answerData.code === 200) {
+              question.answer = answerData.data.answer;
+              this.fillQuestion(question);
+              answered += 1;
+              this.addLog(`第 ${index + 1} 题（${question.type}）作答：${question.answer.join(" / ")}`, "success");
+            } else {
+              failed += 1;
+              this.addLog(`第 ${index + 1} 题失败：${answerData.msg}`, "danger");
+            }
+            this.addQuestion(question);
+          }
+          await sleep(2);
+          if (!this.goNext()) {
+            this.addLog("已到最后一题", "primary");
+            break;
+          }
+          await sleep(1);
+        }
+        this.addLog(`本轮结束：作答 ${answered} 题，跳过 ${skipped} 题，失败 ${failed} 题`, "primary");
+        this.addLog("未自动提交，请核对后手动点右上角「提交作业」", "warning");
+      });
+    }
+  }
+  const useZhsReviewLogic = async () => {
+    hookError();
+    const logStore = useLogStore();
+    const questionStore = useQuestionStore();
+    questionStore.clearQuestion();
+    logStore.clearLog();
+    logStore.addLog("进入知识点练习页（studentReviewTestOrExam）", "primary");
+    logStore.addLog("正在等待题目渲染，请稍候", "warning");
+    let ready = false;
+    for (let i = 0; i < 30; i++) {
+      if (document.querySelector(".questionContent .letterSortNum")) {
+        ready = true;
+        break;
+      }
+      await sleep(1);
+    }
+    if (!ready) {
+      logStore.addLog("未等到题目加载，请刷新页面后重试", "danger");
+      return;
+    }
+    logStore.addLog("题目已就绪，开始逐题作答", "success");
+    const handler = new ZhsReviewHandler();
+    await handler.run();
+  };
+
   const useZhsAnswerLogic = async () => {
     hookError();
     const logStore = useLogStore();
@@ -7351,6 +7530,7 @@
         { keyword: "/singleCourse/knowledgeStudy", logic: useZhsAiCourseLogic },
         { keyword: "/learnPage/", logic: useZhsAiCourseLogic },
         { keyword: "/stuExamWeb.html", logic: useZhsAnswerLogic },
+        { keyword: "/studentReviewTestOrExam", logic: useZhsReviewLogic },
         { keyword: "ucloud.unipus.cn", logic: useUnipusLogic }
       ];
       const updateVisible = (visible) => {
