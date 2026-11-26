@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.14
+// @version      0.3.15
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8236,27 +8236,66 @@
     clearInterval(timer);
     mountApp();
   }, BOOTSTRAP_INTERVAL);
-  // 平台接口抖动时会弹错误提示挡住页面，自动收掉；只处理带错误语义的文案
+  // 平台接口抖动时会弹「网络错误，请稍后重试！」挡住页面。
+  // 常见坑：提示关掉了但 .v-modal 遮罩还在，页面点不动，只能刷新。
+  let netErrorStreak = 0;
   const dismissErrorPrompts = () => {
+    let hitError = false;
     try {
-      const closers = document.querySelectorAll(".el-message--error .el-message__closeBtn");
-      for (const closer of closers) {
-        closer.click();
+      const isErrorText = (text) => /错误|失败|网络|超时|异常|重试|请求/.test(String(text || ""));
+      // 1) 顶部 toast（不限 error 类型）
+      const messages = document.querySelectorAll(".el-message");
+      for (const msg of messages) {
+        if (!isErrorText(msg.textContent)) continue;
+        hitError = true;
+        const close = msg.querySelector(".el-message__closeBtn, .el-icon-close");
+        if (close) {
+          close.click();
+        } else {
+          msg.remove();
+        }
       }
+      // 2) 对话框
       const boxes = document.querySelectorAll(".el-message-box, .el-dialog");
       for (const box of boxes) {
-        const text = box.textContent || "";
-        if (!/错误|失败|网络|超时|异常|重试|请求/.test(text)) continue;
-        if (!/确定|重试|刷新|知道了|关闭/.test(text)) continue;
+        if (!isErrorText(box.textContent)) continue;
+        hitError = true;
         const buttons = box.querySelectorAll(".el-message-box__btns button, .el-dialog__footer button");
-        if (!buttons.length) continue;
-        buttons[buttons.length - 1].click();
+        if (buttons.length) {
+          buttons[buttons.length - 1].click();
+        } else {
+          const wrapper = box.closest(".el-dialog__wrapper") || box;
+          wrapper.remove();
+        }
+      }
+      // 3) 残留遮罩：没有任何打开的对话框却还有 .v-modal，说明拦截了页面点击
+      const openDialog = Array.prototype.some.call(
+        document.querySelectorAll(".el-dialog__wrapper"),
+        (wrapper) => wrapper.style.display !== "none"
+      );
+      const hasBox = document.querySelector(".el-message-box");
+      if (!openDialog && !hasBox) {
+        for (const modal of document.querySelectorAll(".v-modal")) {
+          modal.remove();
+        }
       }
     } catch (error) {
       /* ignore */
     }
+    if (hitError) {
+      netErrorStreak += 1;
+      // 连续两次（约 5 秒）都是网络错误，判定页面已经卡死，自动刷新
+      if (netErrorStreak >= 2) {
+        netErrorStreak = 0;
+        guardedReload("netError", () => {
+          /* 超过 3 次就保持原状，交给用户处理 */
+        });
+      }
+    } else {
+      netErrorStreak = 0;
+    }
   };
-  setInterval(dismissErrorPrompts, 3000);
+  setInterval(dismissErrorPrompts, 2500);
   // 页面加载失败的自救：同一页面最多自动重载 3 次
   const guardedReload = (key, onGiveUp) => {
     try {
