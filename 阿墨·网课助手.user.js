@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.7
+// @version      0.3.8
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6373,7 +6373,25 @@
           await sleep(1);
         }
         this.addLog(`本轮结束：作答 ${answered} 题，跳过 ${skipped} 题，失败 ${failed} 题`, "primary");
-        this.addLog("未自动提交，请核对后手动点右上角「提交作业」", "warning");
+        if (failed > 0) {
+          this.addLog(`有 ${failed} 题作答失败，不自动提交，请核对后手动提交`, "danger");
+          return;
+        }
+        const progressMatch = (document.body.innerText || "").match(/答题进度[\s\S]{0,40}?(\d+)%/);
+        const progress = progressMatch ? parseInt(progressMatch[1], 10) : 0;
+        if (progress < 100) {
+          this.addLog(`答题进度仅 ${progress}%，未满 100%，不自动提交`, "warning");
+          return;
+        }
+        this.addLog("全部题目已作答，3 秒后自动提交", "warning");
+        await sleep(3);
+        const submitBtn = document.querySelector(".reviewDone");
+        if (!submitBtn) {
+          this.addLog("未找到「提交作业」按钮，请手动提交", "danger");
+          return;
+        }
+        submitBtn.click();
+        this.addLog("已自动提交作业", "success");
       });
     }
   }
