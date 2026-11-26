@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.9
+// @version      0.3.10
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6712,19 +6712,38 @@
   const zsAiGetResourceCards = () => {
     const seen = new Set();
     const list = [];
-    for (const selector of ZS_AI_RESOURCE_CARD_SELECTORS) {
-      let nodes = [];
-      try {
-        nodes = Array.from(document.querySelectorAll(selector));
-      } catch (error) {
-        nodes = [];
+    // 学习页资源区分「必学资源」「选学资源」两个分组（.resources-section）。
+    // 自动化只处理必学分组；选学资源不参与播放/阅读。
+    let scopes = [document];
+    try {
+      const sections = Array.from(document.querySelectorAll(".resources-section"));
+      const mustSections = sections.filter((section) => {
+        const title = String(
+          (section.querySelector(".resources-detail-title") || {}).textContent || ""
+        );
+        return /必学/.test(title) && !/选学/.test(title);
+      });
+      if (mustSections.length) {
+        scopes = mustSections;
       }
-      for (const node of nodes) {
-        if (seen.has(node)) continue;
-        seen.add(node);
-        list.push(node);
+    } catch (error) {
+      scopes = [document];
+    }
+    for (const scope of scopes) {
+      for (const selector of ZS_AI_RESOURCE_CARD_SELECTORS) {
+        let nodes = [];
+        try {
+          nodes = Array.from(scope.querySelectorAll(selector));
+        } catch (error) {
+          nodes = [];
+        }
+        for (const node of nodes) {
+          if (seen.has(node)) continue;
+          seen.add(node);
+          list.push(node);
+        }
+        if (list.length) break;
       }
-      if (list.length) break;
     }
     return list;
   };
@@ -6816,6 +6835,23 @@
   const zsAiStudyPointRequired = (point) => zsAiParseRequired(
     (point && point.querySelector(ZS_AI_PROGRESS_TEXT_SELECTOR) || {}).textContent
   );
+  // 学习页主区的「知识点最高掌握度：XX%」（.simplified-mastery__text）
+  const zsAiGetMastery = () => {
+    try {
+      const nodes = document.querySelectorAll(
+        ".simplified-mastery__text, .simplified-mastery__summary, .simplified-mastery"
+      );
+      for (const node of nodes) {
+        const text = zsAiPlain(node.textContent);
+        if (text.indexOf("掌握度") === -1) continue;
+        const match = text.match(/(\d{1,3})\s*%/);
+        if (match) return Number(match[1]);
+      }
+    } catch (error) {
+      return null;
+    }
+    return null;
+  };
   const zsAiStudyPointDone = (point) => {
     const required = zsAiStudyPointRequired(point);
     if (!required) return false;
@@ -7147,6 +7183,8 @@
     const answeredKeys = /* @__PURE__ */ new Set();
     // 答题失败重试策略：同一道题最多重试 3 次，两次之间至少隔 20s
     const failedAnswers = /* @__PURE__ */ new Map();
+    // 掌握度未达标的知识点只提醒一次，避免日志刷屏
+    const masteryWarned = /* @__PURE__ */ new Set();
     const ANSWER_RETRY_LIMIT = 3;
     const ANSWER_RETRY_COOLDOWN_MS = 20000;
     let busy = false;
@@ -7446,6 +7484,18 @@
       if (!next) {
         if (points.every((point) => zsAiStudyPointDone(point))) return "done";
         return blocked ? false : "done";
+      }
+      const mastery = zsAiGetMastery();
+      if (mastery !== null && mastery < 100) {
+        const currentPoint = points[currentIndex];
+        const currentName = (currentPoint && zsAiStudyPointName(currentPoint)) || "当前知识点";
+        if (!masteryWarned.has(currentName)) {
+          masteryWarned.add(currentName);
+          logStore.addLog(
+            `${currentName} 掌握度 ${mastery}%，未达标；该页无测试入口，需在知识点页完成测试`,
+            "warning"
+          );
+        }
       }
       const name = zsAiStudyPointName(next) || "未命名知识点";
       enteredPoints.set(name, Date.now());
