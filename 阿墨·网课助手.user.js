@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.10
+// @version      0.3.11
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6431,6 +6431,103 @@
     const handler = new ZhsReviewHandler();
     await handler.run();
   };
+  const zhsPointPlain = (value) => String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+  const readPointMastery = () => {
+    try {
+      const nodes = document.querySelectorAll(
+        ".simplified-mastery__text, .simplified-mastery__summary, .simplified-mastery"
+      );
+      for (const node of nodes) {
+        const text = zhsPointPlain(node.textContent);
+        if (text.indexOf("掌握度") === -1) continue;
+        const match = text.match(/(\d{1,3})\s*%/);
+        if (match) return Number(match[1]);
+      }
+      // 另一套展示组件：顶部环形图旁的大数字（.charts-rate），是当前掌握度
+      const rate = document.querySelector(".charts-rate");
+      if (rate) {
+        const rateMatch = zhsPointPlain(rate.textContent).match(/(\d{1,3})\s*%/);
+        if (rateMatch) return Number(rateMatch[1]);
+      }
+    } catch (error) {
+      return null;
+    }
+    return null;
+  };
+  const findLeafByText = (pattern, root) => {
+    const scope = root || document;
+    const nodes = Array.from(scope.querySelectorAll("a,span,div,button,li"));
+    return nodes.find((node) => node.children.length === 0 && pattern.test(zhsPointPlain(node.textContent))) || null;
+  };
+  // 知识点详情页 /point/：读掌握度，未达标则进入作答记录
+  const useZhsPointLogic = async () => {
+    hookError();
+    rememberPointTemplate();
+    const logStore = useLogStore();
+    logStore.clearLog();
+    logStore.addLog("进入知识点详情页（/point/）", "primary");
+    let mastery = null;
+    for (let i = 0; i < 20; i++) {
+      mastery = readPointMastery();
+      if (mastery !== null) break;
+      await sleep(1);
+    }
+    if (mastery === null) {
+      logStore.addLog("未读到掌握度，可能页面结构变化", "warning");
+      return;
+    }
+    logStore.addLog(`当前知识点掌握度：${mastery}%`, mastery >= 100 ? "success" : "warning");
+    if (mastery >= 100) {
+      logStore.addLog("掌握度已达标，无需刷题", "success");
+      const info = parsePointPath(location.pathname);
+      const state = getMasteryState();
+      if (info && state.done.indexOf(info.pointId) === -1) {
+        state.done.push(info.pointId);
+      }
+      if (info && state.pending === info.pointId) {
+        state.pending = null;
+        saveMasteryState(state);
+        logStore.addLog("刷题完成，返回学习页继续下一个知识点", "success");
+        await sleep(2);
+        location.href = buildLearnUrl(info);
+        return;
+      }
+      saveMasteryState(state);
+      return;
+    }
+    if (/建设中/.test(document.body.innerText || "")) {
+      logStore.addLog("该知识点测试功能显示「建设中」，跳过", "warning");
+      return;
+    }
+    const link = findLeafByText(/查看作答记录/);
+    if (!link) {
+      logStore.addLog("未找到「查看作答记录与解析」入口，跳过", "warning");
+      return;
+    }
+    logStore.addLog("掌握度未达标，进入作答记录准备重做", "primary");
+    await sleep(1);
+    link.click();
+  };
+  // 作答记录页 /examPreview/：点「重新答题」进入测试
+  const useZhsExamPreviewLogic = async () => {
+    hookError();
+    const logStore = useLogStore();
+    logStore.clearLog();
+    logStore.addLog("进入作答记录页（/examPreview/）", "primary");
+    let btn = null;
+    for (let i = 0; i < 15; i++) {
+      btn = findLeafByText(/重新答题/);
+      if (btn) break;
+      await sleep(1);
+    }
+    if (!btn) {
+      logStore.addLog("未找到「重新答题」按钮，请手动进入", "warning");
+      return;
+    }
+    logStore.addLog("点击重新答题，进入测试页", "primary");
+    await sleep(1);
+    btn.click();
+  };
 
   const useZhsAnswerLogic = async () => {
     hookError();
@@ -7173,6 +7270,63 @@
       });
     }
   }
+  // ===== 掌握度刷题状态（跨页面持久化）=====
+  const ZHS_MASTERY_STATE_KEY = "zhsMasteryState";
+  const ZHS_POINT_TEMPLATE_KEY = "zhsPointTemplate";
+  const getMasteryState = () => {
+    try {
+      const raw = _GM_getValue(ZHS_MASTERY_STATE_KEY, "");
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === "object") {
+        if (!Array.isArray(parsed.done)) parsed.done = [];
+        if (!parsed.tried || typeof parsed.tried !== "object") parsed.tried = {};
+        return parsed;
+      }
+    } catch (error) {
+      /* ignore */
+    }
+    return { done: [], tried: {} };
+  };
+  const saveMasteryState = (state) => {
+    try {
+      _GM_setValue(ZHS_MASTERY_STATE_KEY, JSON.stringify(state));
+    } catch (error) {
+      /* ignore */
+    }
+  };
+  // point 页 URL 模板：/point/:courseId/:paperId/:classId/:pointId/:tail
+  const parsePointPath = (path) => {
+    const match = String(path || "").match(/\/point\/(\d+)\/(\d+)\/(\d+)\/(\d+)\/(\d+)/);
+    if (!match) return null;
+    return { courseId: match[1], paperId: match[2], classId: match[3], pointId: match[4], tail: match[5] };
+  };
+  const rememberPointTemplate = () => {
+    const info = parsePointPath(location.pathname);
+    if (!info) return;
+    try {
+      _GM_setValue(ZHS_POINT_TEMPLATE_KEY, JSON.stringify({ paperId: info.paperId, tail: info.tail, classId: info.classId }));
+    } catch (error) {
+      /* ignore */
+    }
+  };
+  const getPointTemplate = () => {
+    try {
+      const raw = _GM_getValue(ZHS_POINT_TEMPLATE_KEY, "");
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && parsed.paperId && parsed.tail) return parsed;
+    } catch (error) {
+      /* ignore */
+    }
+    return null;
+  };
+  const buildPointUrl = (route, template) => {
+    if (!route || !template) return "";
+    return `/point/${route.courseId}/${template.paperId}/${route.classId || template.classId}/${route.nodeUid}/${template.tail}`;
+  };
+  const buildLearnUrl = (info) => {
+    if (!info) return "";
+    return `/learnPage/${info.courseId}/${info.pointId}/${info.classId}`;
+  };
   const useZhsAiCourseLogic = () => {
     hookError();
     const logStore = useLogStore();
@@ -7489,10 +7643,28 @@
       if (mastery !== null && mastery < 100) {
         const currentPoint = points[currentIndex];
         const currentName = (currentPoint && zsAiStudyPointName(currentPoint)) || "当前知识点";
+        const route = zsAiParseRoute();
+        const template = getPointTemplate();
+        const state = getMasteryState();
+        const nodeKey = (route && route.nodeUid) || currentName;
+        const tried = Number(state.tried[nodeKey] || 0);
+        if (template && route && tried < 2) {
+          state.tried[nodeKey] = tried + 1;
+          state.pending = nodeKey;
+          saveMasteryState(state);
+          logStore.addLog(
+            `${currentName} 掌握度 ${mastery}%，跳转知识点详情刷题（第 ${tried + 1} 次）`,
+            "warning"
+          );
+          location.href = buildPointUrl(route, template);
+          return true;
+        }
         if (!masteryWarned.has(currentName)) {
           masteryWarned.add(currentName);
           logStore.addLog(
-            `${currentName} 掌握度 ${mastery}%，未达标；该页无测试入口，需在知识点页完成测试`,
+            template
+              ? `${currentName} 掌握度 ${mastery}%，已重试 ${tried} 次仍未达标，跳过`
+              : `${currentName} 掌握度 ${mastery}%，尚未采集到知识点详情页模板（手动打开一次 /point/ 页即可）`,
             "warning"
           );
         }
@@ -7611,6 +7783,8 @@
         { keyword: "/learnPage/", logic: useZhsAiCourseLogic },
         { keyword: "/stuExamWeb.html", logic: useZhsAnswerLogic },
         { keyword: "/studentReviewTestOrExam", logic: useZhsReviewLogic },
+        { keyword: "/examPreview/", logic: useZhsExamPreviewLogic },
+        { keyword: "/point/", logic: useZhsPointLogic },
         { keyword: "ucloud.unipus.cn", logic: useUnipusLogic }
       ];
       const updateVisible = (visible) => {
