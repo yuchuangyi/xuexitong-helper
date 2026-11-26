@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.17
+// @version      0.3.20
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
-// @description  🖋 阿墨·网课助手 —— 全平台网课学习辅助。1、已适配超星学习通、知到智慧树（含新版 AI 课程知识学习页）、Unipus，更多平台持续适配中；2、视频自动播放 / 静音 / 倍速，任务点自动跳转；3、随堂练习、测验、作业自动答题，答案由 DeepSeek V4.1（deepseek-flash）生成；4、仅供学习交流使用，不收集手机号、学校信息等隐私内容。
+// @description  🖋 阿墨·网课助手 —— 全平台网课学习辅助。1、已适配超星学习通、知到智慧树（含新版 AI 课程知识学习页）、WE Learn（welearn.sflep.com）、Unipus，更多平台持续适配中；2、视频自动播放 / 静音 / 倍速，任务点自动跳转；3、随堂练习、测验、作业自动答题，答案由 DeepSeek V4.1（deepseek-flash）生成；4、仅供学习交流使用，不收集手机号、学校信息等隐私内容。
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext x='50' y='54' text-anchor='middle' dominant-baseline='central' font-size='82' font-family='Apple Color Emoji,Segoe UI Emoji,Noto Color Emoji,sans-serif'%3E%F0%9F%96%8B%3C/text%3E%3C/svg%3E
 // @match        *://*.chaoxing.com/*
@@ -15,6 +15,7 @@
 // @match        *://*.gdhkmooc.com/*
 // @match        *://*.zhihuishu.com/*
 // @match        *://*.unipus.cn/*
+// @match        *://welearn.sflep.com/*
 // @require      https://lib.baomitu.com/vue/3.4.31/vue.global.prod.js
 // @require      https://lib.baomitu.com/vue-demi/0.14.7/index.iife.js
 // @require      data:application/javascript,window.Vue%3DVue%3B
@@ -351,6 +352,53 @@
               name: "答题设置",
               params: [{
                 name: "是否自动下一题",
+                value: true,
+                type: "boolean"
+              }]
+            }]
+          },
+          sflep: {
+            name: "WE Learn 网课助手",
+            parts: [{
+              name: "学习设置",
+              params: [{
+                name: "自动推进下一节",
+                value: true,
+                type: "boolean"
+              }, {
+                name: "单项最少停留秒数",
+                value: 60,
+                type: "number",
+                min: 10,
+                max: 1800,
+                step: 10
+              }, {
+                name: "无学时要求时最长停留秒数",
+                value: 900,
+                type: "number",
+                min: 60,
+                max: 7200,
+                step: 60
+              }, {
+                name: "媒体自动播放并静音",
+                value: true,
+                type: "boolean"
+              }, {
+                name: "媒体倍速",
+                value: 1.5,
+                type: "number",
+                min: 1,
+                max: 4,
+                step: 0.5
+              }]
+            }, {
+              name: "答题设置",
+              params: [{
+                name: "自动作答客观题",
+                value: true,
+                type: "boolean"
+              }, {
+                name: "答完自动提交",
                 value: true,
                 type: "boolean"
               }]
@@ -7866,6 +7914,562 @@
   };
   /* ================= 智慧树 AI 课程（知识学习页）适配 · 结束 ================= */
 
+  /* ================= WE Learn（welearn.sflep.com）适配 · 开始 ================= */
+  // 平台机制（2026-11 真机核对，别照搬别的平台的假设）：
+  // 1) 外层 student/StudyCourse.aspx 是 ASP.NET WebForms：右侧目录树 + #contentFrame 内嵌课件
+  // 2) 课件域 centercourseware.sflep.com 与外层都设了 document.domain=sflep.com，可直接跨子域读写
+  // 3) 完成标记 = 目录项 li 上的 course_disable（EndSCO 时由 MarkFinishStyle 加上去）
+  // 4) 学习时长由服务端按 KeepLearnTimeAndCheckToken 每 60s 心跳累计，客户端改不了；
+  //    timelitsec 是 startsco 返回的单节要求秒数，复习模式的条目不会赋值
+  // 5) 课件内部的 next 会回调外层 NextSCO()，所以推进直接用平台自己的 SelectSCO 最稳
+  const SFLEP_TICK_MS = 3000;
+  const SFLEP_ADVANCE_COOLDOWN_MS = 9000;
+  // 平台已经记完成的条目，留这么久让 savescoinfo 落库就够了，
+  // 不用按「最少停留」空等 —— 230 个条目每条空等 60s 就是一整天
+  const SFLEP_DONE_GRACE_SECONDS = 8;
+  // 录音/跟读类条目浏览器永远做不了，别按最长停留干等
+  const SFLEP_UNSUPPORTED_DWELL_SECONDS = 60;
+  // 进度心跳间隔：面板里能直接看到跑得快不快
+  const SFLEP_PROGRESS_LOG_MS = 600000;
+  const sflepFrame = () => document.getElementById("contentFrame");
+  const sflepFrameDoc = () => {
+    try {
+      const frame = sflepFrame();
+      return frame ? frame.contentDocument : null;
+    } catch (error) {
+      return null;
+    }
+  };
+  const sflepText = (value) => String(value == null ? "" : value).replace(/\s+/g, " ").trim();
+  const sflepStyle = (el) => {
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      return win.getComputedStyle(el);
+    } catch (error) {
+      return null;
+    }
+  };
+  const sflepVisible = (el) => {
+    if (!el) return false;
+    try {
+      if (!el.getClientRects().length) return false;
+      const style = sflepStyle(el);
+      return !style || (style.display !== "none" && style.visibility !== "hidden");
+    } catch (error) {
+      return false;
+    }
+  };
+  const sflepClick = (el) => {
+    if (!el) return false;
+    try {
+      const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      ["mousedown", "mouseup", "click"].forEach((type) => {
+        el.dispatchEvent(new win.MouseEvent(type, { bubbles: true, cancelable: true, view: win }));
+      });
+      return true;
+    } catch (error) {
+      try {
+        el.click();
+        return true;
+      } catch (err) {
+        return false;
+      }
+    }
+  };
+  // 目录树：只要 li 自己那一层的 a[onclick*=SelectSCO]，别被嵌套的子条目骗到
+  const sflepCatalog = () => {
+    const items = [];
+    document.querySelectorAll('li[id^="liSCO_"]').forEach((li) => {
+      const link =
+        li.querySelector(':scope > span > a[onclick*="SelectSCO"]') ||
+        li.querySelector(':scope > a[onclick*="SelectSCO"]');
+      if (!link) return;
+      const id = String(li.id || "").slice(6);
+      if (!id) return;
+      items.push({
+        id,
+        name: sflepText(link.getAttribute("title") || link.textContent) || id,
+        done: li.classList.contains("course_disable")
+      });
+    });
+    return items;
+  };
+  const sflepCurrentId = () => {
+    const li = document.querySelector(".courseware_current");
+    if (li && li.id && li.id.indexOf("liSCO_") === 0) return li.id.slice(6);
+    return "";
+  };
+  const sflepScorm = (key) => {
+    try {
+      const api = _unsafeWindow.API_1484_11;
+      if (!api) return "";
+      const value = api.GetValue(key);
+      return value == null ? "" : String(value);
+    } catch (error) {
+      return "";
+    }
+  };
+  const sflepRequiredSeconds = () => {
+    const value = Number(_unsafeWindow.timelitsec);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  const sflepPlayMedia = (rate) => {
+    const doc = sflepFrameDoc();
+    if (!doc) return 0;
+    let count = 0;
+    doc.querySelectorAll("audio, video").forEach((media) => {
+      try {
+        if (!media.muted) media.muted = true;
+        const target = Number(rate);
+        if (Number.isFinite(target) && target > 0 && Math.abs(Number(media.playbackRate) - target) > 0.01) {
+          media.playbackRate = target;
+        }
+        if (media.paused && !media.ended) {
+          const played = media.play();
+          if (played && typeof played.catch === "function") played.catch(() => {});
+        }
+        count += 1;
+      } catch (error) {
+        /* ignore */
+      }
+    });
+    return count;
+  };
+  // 题目采集（2026-11 真机核对，和打包出来的模板不一样，按真实 DOM 写）：
+  // - 选项题：<et-choice key="b"><ol><li>…</li></ol></et-choice>，li 上没有 ng-click，
+  //   是靠组件在 et-choice 上做事件委托；点完 li 会带 chosen 类
+  // - 点「Key」后正确项带 key 类，填空题的参考答案在 et-blank .key 节点里
+  // - 提交守卫是 progress_measure===1，也就是所有小题都要作答，缺一个就不会提交
+  const sflepQuestionRoot = () => {
+    const doc = sflepFrameDoc();
+    return doc ? doc.querySelector("et-item") : null;
+  };
+  const sflepToggleKey = () => {
+    const doc = sflepFrameDoc();
+    if (!doc) return false;
+    const btn = Array.from(doc.querySelectorAll("et-button")).find(
+      (el) => /^key$/i.test(sflepText(el.textContent)) || String(el.getAttribute("action") || "") === "item.toggleKey()"
+    );
+    if (!btn) return false;
+    return sflepClick(btn.querySelector("button") || btn);
+  };
+  // 用课件自带的 Key 作答，返回 { total, answered }
+  const sflepFillFromKey = (item) => {
+    if (!item) return { total: 0, answered: 0 };
+    let total = 0;
+    let answered = 0;
+    Array.from(item.querySelectorAll("et-choice")).forEach((choice) => {
+      const options = Array.from(choice.querySelectorAll("li"));
+      if (options.length < 2) return;
+      total += 1;
+      const keyOptions = options.filter((li) => li.classList.contains("key"));
+      if (!keyOptions.length) return;
+      const chosen = options.filter((li) => li.classList.contains("chosen"));
+      const already =
+        keyOptions.every((li) => li.classList.contains("chosen")) && chosen.length === keyOptions.length;
+      if (already) {
+        answered += 1;
+        return;
+      }
+      // 先把选错的清掉，再点正确答案
+      chosen.forEach((li) => {
+        if (keyOptions.indexOf(li) === -1) sflepClick(li);
+      });
+      keyOptions.forEach((li) => {
+        if (!li.classList.contains("chosen")) sflepClick(li);
+      });
+      answered += 1;
+    });
+    Array.from(item.querySelectorAll("et-blank, et-multi-blank")).forEach((blank) => {
+      const field = blank.querySelector("textarea.blank, input.blank, textarea, input");
+      if (!field) return;
+      total += 1;
+      const keyEl = blank.querySelector(".key");
+      const answer = sflepText(keyEl && keyEl.textContent);
+      if (!answer) return;
+      if (sflepText(field.value) === answer) {
+        answered += 1;
+        return;
+      }
+      // 填空是 Angular ng-model 绑定的，必须派发 input 事件才会回写模型
+      const win = (field.ownerDocument && field.ownerDocument.defaultView) || window;
+      field.focus();
+      field.value = answer;
+      field.dispatchEvent(new win.Event("input", { bubbles: true }));
+      field.dispatchEvent(new win.Event("change", { bubbles: true }));
+      field.blur();
+      answered += 1;
+    });
+    return { total, answered };
+  };
+  const sflepSubmitButton = () => {
+    const doc = sflepFrameDoc();
+    if (!doc) return null;
+    return (
+      Array.from(doc.querySelectorAll("et-button")).find(
+        (el) => /^submit$/i.test(sflepText(el.textContent)) || String(el.getAttribute("action") || "") === "item.submit()"
+      ) || null
+    );
+  };
+  // 客观题提交前会弹「确认提交？」，这一步不点等于没交；只在真的弹窗里点，避免重复提交
+  const sflepClickSubmit = () => {
+    const btn = sflepSubmitButton();
+    if (!btn) return false;
+    return sflepClick(btn.querySelector("button") || btn);
+  };
+  const sflepConfirmSubmit = () => {
+    const doc = sflepFrameDoc();
+    if (!doc) return false;
+    const modals = Array.from(doc.querySelectorAll(".modal, .modal-dialog, [class*='dialog']")).filter(
+      (el) => sflepVisible(el) && /确认提交|是否继续提交/.test(sflepText(el.textContent))
+    );
+    for (const modal of modals) {
+      const buttons = Array.from(modal.querySelectorAll("button, a"));
+      for (const el of buttons) {
+        const label = sflepText(el.textContent);
+        if (/取消|cancel/i.test(label)) continue;
+        if (/继续提交|确定|确认|提交/i.test(label)) {
+          if (sflepClick(el)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const useSflepCourseLogic = () => {
+    hookError();
+    const logStore = useLogStore();
+    const questionStore = useQuestionStore();
+    const configStore = useConfigStore();
+    questionStore.clearQuestion();
+    // 基类的方法是在构造函数里用 __publicField 挂到实例上的，不在原型上，
+    // 所以必须 new 一个实例，不能 Object.create(prototype)
+    const matcher = new BaseQuestionHandler();
+    const getSetting = (partIndex, paramIndex, fallback) => {
+      try {
+        const value = configStore.platformParams.sflep.parts[partIndex].params[paramIndex].value;
+        return value === void 0 || value === null ? fallback : value;
+      } catch (error) {
+        return fallback;
+      }
+    };
+    const autoNext = () => getSetting(0, 0, true) !== false;
+    const minDwellSeconds = () => {
+      const value = Number(getSetting(0, 1, 60));
+      return Number.isFinite(value) && value > 0 ? value : 60;
+    };
+    const maxDwellSeconds = () => {
+      const value = Number(getSetting(0, 2, 900));
+      return Number.isFinite(value) && value > 0 ? value : 900;
+    };
+    const autoMedia = () => getSetting(0, 3, true) !== false;
+    const mediaRate = () => {
+      const value = Number(getSetting(0, 4, 1.5));
+      return Number.isFinite(value) && value > 0 ? value : 1;
+    };
+    const autoAnswer = () => getSetting(1, 0, true) !== false;
+    const autoSubmit = () => getSetting(1, 1, true) !== false;
+    const state = {
+      id: "",
+      name: "",
+      enteredAt: 0,
+      answered: /* @__PURE__ */ new Set(),
+      skipped: /* @__PURE__ */ new Set(),
+      // 客观题的作答只能提交一次，交过的条目记下来别重复点
+      submitted: /* @__PURE__ */ new Set(),
+      aiFailed: /* @__PURE__ */ new Set(),
+      keyTriedFor: "",
+      lastPartialFingerprint: "",
+      round: 1,
+      lastAdvanceAt: 0,
+      lastLogAt: 0,
+      lastProgressAt: 0,
+      finished: false
+    };
+    let busy = false;
+    const startedAt = Date.now();
+    const catalogName = (id) => {
+      const found = sflepCatalog().find((item) => item.id === id);
+      return found ? found.name : id;
+    };
+    // 挑下一个：先在当前条目之后找，找不到再从头扫（保证不原地打转）
+    const pickTarget = () => {
+      const list = sflepCatalog();
+      const index = list.findIndex((item) => item.id === state.id);
+      const pending = list.filter(
+        (item) => !item.done && item.id !== state.id && !state.skipped.has(item.id)
+      );
+      if (!pending.length) return null;
+      const after = pending.find((item) => list.findIndex((entry) => entry.id === item.id) > index);
+      return after || pending[0];
+    };
+    const pendingCount = () => sflepCatalog().filter((item) => !item.done).length;
+    const goTo = (id) => {
+      if (!id) return false;
+      // 进下一个条目前先把上一节的学时要求清掉：
+      // 复习模式的条目 startsco 不会重新赋值，不清就会拿着上一节的数值一直等
+      try {
+        _unsafeWindow.timelitsec = 0;
+      } catch (error) {
+        /* ignore */
+      }
+      const link = document.querySelector('li[id="liSCO_' + id + '"] a[onclick*="SelectSCO"]');
+      if (link && sflepClick(link)) return true;
+      const fn = _unsafeWindow.SelectSCO;
+      if (typeof fn === "function") {
+        fn(id);
+        return true;
+      }
+      return false;
+    };
+    const advance = (reason) => {
+      const now = Date.now();
+      if (now - state.lastAdvanceAt < SFLEP_ADVANCE_COOLDOWN_MS) return false;
+      let target = pickTarget();
+      // 第一轮超时跳过的条目，走完一圈后回头再试一次（很多条目只是加载慢）
+      if (!target && state.round === 1 && state.skipped.size > 0) {
+        const skippedCount = state.skipped.size;
+        state.round = 2;
+        state.skipped.clear();
+        logStore.addLog("第一轮跳过了 " + skippedCount + " 条，开始第二轮重试", "warning");
+        target = pickTarget();
+      }
+      if (!target) {
+        state.finished = true;
+        logStore.addLog("目录里已经没有未完成的条目了，自动化结束", "success");
+        return false;
+      }
+      state.lastAdvanceAt = now;
+      state.answered.clear();
+      logStore.addLog(
+        "切换条目：" + target.name + (reason ? "（" + reason + "）" : ""),
+        reason === "超时" ? "warning" : "primary"
+      );
+      if (!goTo(target.id)) logStore.addLog("没能点进下一个条目，请手动点一下目录", "danger");
+      return true;
+    };
+    // 课件没给 Key 的选项题，用 DeepSeek 兜底，一次只答一题，答完下一轮再接
+    const answerOneByAI = async (item) => {
+      const choices = Array.from(item.querySelectorAll("et-choice")).filter((choice) => {
+        const options = Array.from(choice.querySelectorAll("li"));
+        if (options.length < 2) return false;
+        if (options.some((li) => li.classList.contains("key"))) return false;
+        return !options.some((li) => li.classList.contains("chosen"));
+      });
+      const choice = choices[0];
+      if (!choice) return "";
+      const options = Array.from(choice.querySelectorAll("li"));
+      const optionsText = options.map((li) => sflepText(li.textContent));
+      const stemNode = item.querySelector("et-stem") || item.querySelector("et-task-title");
+      const title = sflepText((stemNode && stemNode.textContent) || "").slice(0, 400);
+      const fingerprint = state.id + "##" + title.slice(0, 60) + "##" + optionsText.join("|").slice(0, 100);
+      if (state.aiFailed.has(fingerprint)) return "";
+      const question = {
+        type: "单选题",
+        title: title || sflepText(item.textContent).slice(0, 400),
+        optionsText,
+        options: options.map((el) => ({ text: el })),
+        answer: [],
+        workType: "",
+        refer: ""
+      };
+      const answerData = await getAnswer(question);
+      if (!answerData || answerData.code !== 200) {
+        state.aiFailed.add(fingerprint);
+        logStore.addLog("AI 答题失败：" + ((answerData && answerData.msg) || "未知错误"), "danger");
+        return "";
+      }
+      const answers = (answerData.data && answerData.data.answer) || [];
+      question.answer = answers;
+      questionStore.addQuestion(question);
+      const optionMap = {};
+      options.forEach((el, index) => {
+        optionMap[optionsText[index] || "选项" + (index + 1)] = el;
+      });
+      let picked = "";
+      answers.forEach((answer) => {
+        const el = matcher.findMatchedOption(optionMap, String(answer));
+        if (el) {
+          sflepClick(el);
+          picked = sflepText(el.textContent).slice(0, 24);
+        }
+      });
+      if (!picked) {
+        state.aiFailed.add(fingerprint);
+        return "";
+      }
+      logStore.addLog("AI 作答：" + picked, "success");
+      return "answered";
+    };
+    const answerOnce = async () => {
+      if (busy) return false;
+      const item = sflepQuestionRoot();
+      if (!item) return false;
+      const total = item.querySelectorAll("et-choice").length + item.querySelectorAll("et-blank, et-multi-blank").length;
+      if (!total) return false;
+      const fingerprint = state.id + "##" + total;
+      busy = true;
+      try {
+        // 1) 展开课件自带的参考答案（Key）
+        // 注意：填空题的 .key 节点一直在 DOM 里（只是 display:none），
+        // 所以不能拿它判断要不要点 Key，只能看选项题有没有 li.key
+        const hasChoice = item.querySelectorAll("et-choice").length > 0;
+        const choiceKeys = item.querySelectorAll("et-choice li.key").length;
+        if (hasChoice && !choiceKeys && state.keyTriedFor !== state.id) {
+          state.keyTriedFor = state.id;
+          if (sflepToggleKey()) {
+            logStore.addLog("正在展开课件自带的 Key（标准答案）", "primary");
+            await sleep(2);
+          }
+        }
+        // 2) 按 Key 作答
+        const filled = sflepFillFromKey(item);
+        if (filled.total && filled.answered >= filled.total) {
+          if (!state.answered.has(fingerprint)) {
+            state.answered.add(fingerprint);
+            logStore.addLog("按课件 Key 作答完成：" + filled.total + " 小题", "success");
+          }
+          if (!autoSubmit()) return false;
+          if (state.submitted.has(state.id)) return false;
+          if (!sflepClickSubmit()) {
+            logStore.addLog("没找到提交按钮，请手动提交", "warning");
+            return false;
+          }
+          state.submitted.add(state.id);
+          logStore.addLog("已点击提交，正在确认弹窗", "primary");
+          await sleep(2);
+          if (sflepConfirmSubmit()) logStore.addLog("已确认提交", "success");
+          else logStore.addLog("没等到确认弹窗，若停在确认框请手动点一下", "warning");
+          return true;
+        }
+        // 3) 还有小题没答：先记一次进度，再让 AI 补一题
+        if (filled.total && state.lastPartialFingerprint !== fingerprint) {
+          state.lastPartialFingerprint = fingerprint;
+          logStore.addLog(
+            "本题 " + filled.total + " 小题，按 Key 已答 " + filled.answered + "，其余交给 AI",
+            "warning"
+          );
+        }
+        if (!autoAnswer()) return false;
+        const aiResult = await answerOneByAI(item);
+        return !!aiResult;
+      } catch (error) {
+        logStore.addLog("答题异常：" + ((error && error.message) || error), "danger");
+      } finally {
+        busy = false;
+      }
+      return true;
+    };
+    const tick = async () => {
+      if (busy || state.finished) return;
+      try {
+        const currentId = sflepCurrentId();
+        if (!currentId) {
+          if (Date.now() - startedAt > 15000 && Date.now() - state.lastLogAt > 60000) {
+            state.lastLogAt = Date.now();
+            logStore.addLog("没找到当前条目，请确认已进入课程且目录已加载", "warning");
+          }
+          return;
+        }
+        if (currentId !== state.id) {
+          state.id = currentId;
+          state.name = catalogName(currentId);
+          state.enteredAt = Date.now();
+          state.answered.clear();
+          logStore.addLog(
+            "进入条目：" + state.name + "（剩余 " + pendingCount() + " 条未完成）",
+            "success"
+          );
+        }
+        const elapsed = Math.round((Date.now() - state.enteredAt) / 1000);
+        // 目录里已经没有未完成条目了就收工（course_disable 只在 EndSCO 时才加，
+        // 所以这里必须整体扫一遍，不能只看当前这一条）
+        const catalog = sflepCatalog();
+        if (catalog.length && !catalog.some((item) => !item.done)) {
+          state.finished = true;
+          logStore.addLog("目录里已经没有未完成的条目了，自动化结束", "success");
+          return;
+        }
+        // 进度心跳：把已完成数写进日志和 localStorage，随时能核对有没有在动
+        if (Date.now() - state.lastProgressAt > SFLEP_PROGRESS_LOG_MS) {
+          state.lastProgressAt = Date.now();
+          const doneCount = catalog.filter((item) => item.done).length;
+          logStore.addLog("进度：" + doneCount + "/" + catalog.length + " 已完成", "primary");
+          try {
+            localStorage.setItem(
+              "amoSflepProgress",
+              JSON.stringify({ done: doneCount, total: catalog.length, at: Date.now(), current: state.name })
+            );
+          } catch (error) {
+            /* ignore */
+          }
+        }
+        // 刚切过条目：页面还在加载，这段空窗期先别做题，
+        // 否则会对着上一节的 DOM 再交一次答案（平台按答题次数计分，重复提交很脏）
+        if (state.lastAdvanceAt && Date.now() - state.lastAdvanceAt < SFLEP_ADVANCE_COOLDOWN_MS) return;
+        if (autoMedia()) sflepPlayMedia(mediaRate());
+        if (autoAnswer()) {
+          const handled = await answerOnce();
+          if (handled) return;
+        }
+        const required = sflepRequiredSeconds();
+        // 真机上做完题后 cmi.completion_status 不一定立刻翻成 completed
+        // （Practice Test 就是这样：SCORM 里还是 not_attempted，目录项已经 course_disable），
+        // 所以两个信号都要看
+        const doneLi = document.getElementById("liSCO_" + state.id);
+        const completed =
+          sflepScorm("cmi.completion_status") === "completed" ||
+          (!!doneLi && doneLi.classList.contains("course_disable"));
+        const minDwell = minDwellSeconds();
+        const maxDwell = maxDwellSeconds();
+        const needSeconds = required > 0 ? Math.max(required, minDwell) : minDwell;
+        if (Date.now() - state.lastLogAt > 30000) {
+          state.lastLogAt = Date.now();
+          const requirement = required > 0 ? "本节要求 " + required + "s" : "本节未取到学时要求";
+          logStore.addLog(
+            "停留 " + elapsed + "s / " + requirement + (completed ? "，平台已记完成" : ""),
+            "primary"
+          );
+        }
+        if (!autoNext()) return;
+        // 已记完成：有学时要求就等够，没有就留 8s 让保存落库即可
+        if (completed) {
+          const gate = required > 0 ? Math.max(required, minDwell) : SFLEP_DONE_GRACE_SECONDS;
+          if (elapsed >= gate) {
+            advance("已完成");
+          }
+          return;
+        }
+        // 录音/跟读题：浏览器做不了，攒一小段时长就跳过，别按最长停留干等
+        const innerDoc = sflepFrameDoc();
+        if (innerDoc && innerDoc.querySelector("et-recorder, et-follow-me, et-talk") && elapsed >= SFLEP_UNSUPPORTED_DWELL_SECONDS) {
+          state.skipped.add(state.id);
+          logStore.addLog("「" + state.name + "」是录音/跟读题，浏览器完成不了，先跳过", "warning");
+          advance("需要 App");
+          return;
+        }
+        if (elapsed >= Math.max(needSeconds, maxDwell)) {
+          state.skipped.add(state.id);
+          logStore.addLog(
+            "「" + state.name + "」停留 " + elapsed + "s 仍未标记完成，先跳过（稍后回头再试）",
+            "warning"
+          );
+          advance("超时");
+        }
+      } catch (error) {
+        logStore.addLog("自动化异常：" + ((error && error.message) || error), "danger");
+      }
+    };
+    logStore.addLog("阿墨·网课助手已接管 WE Learn 课程页", "primary");
+    logStore.addLog("按目录顺序走未完成条目，播媒体、答客观题、攒够学时再切下一节", "primary");
+    logStore.addLog("学习时长由服务端按心跳累计，本标签页必须保持前台", "warning");
+    if (!configStore.deepseek.apiKey) {
+      logStore.addLog("尚未填写 DeepSeek API Key，遇到选择题无法自动作答", "danger");
+    }
+    tick();
+    setInterval(tick, SFLEP_TICK_MS);
+  };
+  /* ================= WE Learn（welearn.sflep.com）适配 · 结束 ================= */
+
   const DEFAULT_CARD_WIDTH = "310px";
   const ANSWER_CARD_WIDTH = "630px";
   const ANSWER_TAB_NAME = "1";
@@ -7902,7 +8506,8 @@
         { keyword: "/studentReviewTestOrExam", logic: useZhsReviewLogic },
         { keyword: "/examPreview/", logic: useZhsExamPreviewLogic },
         { keyword: "/point/", logic: useZhsPointLogic },
-        { keyword: "ucloud.unipus.cn", logic: useUnipusLogic }
+        { keyword: "ucloud.unipus.cn", logic: useUnipusLogic },
+        { keyword: "/student/StudyCourse.aspx", logic: useSflepCourseLogic }
       ];
       const updateVisible = (visible) => {
         isShow.value = visible;
@@ -8173,6 +8778,7 @@
     __name: "App",
     setup(__props) {
       const platformMatchers = [
+        { keyword: "welearn.sflep.com", platformName: "sflep" },
         { keyword: "ai-smart-course-student-pro", platformName: "zhsAi" },
         { keyword: "chaoxing", platformName: "cx" },
         { keyword: "zhihuishu", platformName: "zhs" },
