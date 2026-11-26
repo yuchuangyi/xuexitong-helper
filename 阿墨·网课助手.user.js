@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.21
+// @version      0.3.23
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8081,20 +8081,28 @@
       answered += 1;
     });
     Array.from(item.querySelectorAll("et-blank, et-multi-blank")).forEach((blank) => {
-      const field = blank.querySelector("textarea.blank, input.blank, textarea, input");
+      // 填空题有两种形态（都实测过）：
+      //   1) <textarea class="blank"> / <input class="blank">   —— 大段作答
+      //   2) <span class="blank" contenteditable ng-model>      —— 行内小空，比如填 France / 1943
+      const field = blank.querySelector(
+        "textarea.blank, input.blank, span.blank, .blank[contenteditable], [contenteditable], textarea, input"
+      );
       if (!field) return;
       total += 1;
       const keyEl = blank.querySelector(".key");
       const answer = sflepText(keyEl && keyEl.textContent);
       if (!answer) return;
-      if (sflepText(field.value) === answer) {
+      const editable = field.hasAttribute("contenteditable");
+      const current = editable ? sflepText(field.textContent) : sflepText(field.value);
+      if (current === answer) {
         answered += 1;
         return;
       }
       // 填空是 Angular ng-model 绑定的，必须派发 input 事件才会回写模型
       const win = (field.ownerDocument && field.ownerDocument.defaultView) || window;
       field.focus();
-      field.value = answer;
+      if (editable) field.textContent = answer;
+      else field.value = answer;
       field.dispatchEvent(new win.Event("input", { bubbles: true }));
       field.dispatchEvent(new win.Event("change", { bubbles: true }));
       field.blur();
@@ -8303,9 +8311,22 @@
     };
     const answerOnce = async () => {
       if (busy) return false;
-      const item = sflepQuestionRoot();
+      let item = sflepQuestionRoot();
       if (!item) return false;
-      const total = item.querySelectorAll("et-choice").length + item.querySelectorAll("et-blank, et-multi-blank").length;
+      let total = item.querySelectorAll("et-choice").length + item.querySelectorAll("et-blank, et-multi-blank").length;
+      // 刚切过来时 iframe 可能还没渲染完：在同一个 tick 里等一下再看一次。
+      // 标签被 Chrome 降频到 1 分钟一次时，这一下能省掉整整一分钟
+      if (!total && Date.now() - state.enteredAt < 20000) {
+        busy = true;
+        try {
+          await sleep(4);
+        } finally {
+          busy = false;
+        }
+        item = sflepQuestionRoot();
+        if (!item) return false;
+        total = item.querySelectorAll("et-choice").length + item.querySelectorAll("et-blank, et-multi-blank").length;
+      }
       if (!total) return false;
       const fingerprint = state.id + "##" + total;
       busy = true;
@@ -8340,6 +8361,11 @@
           await sleep(2);
           if (sflepConfirmSubmit()) logStore.addLog("已确认提交", "success");
           else logStore.addLog("没等到确认弹窗，若停在确认框请手动点一下", "warning");
+          // 提交后平台一般 1-2 秒就记完成：直接在这一轮里推进，
+          // 否则标签被降频时每条都要多等整整一分钟
+          await sleep(3);
+          const justDone = document.getElementById("liSCO_" + state.id);
+          if (justDone && justDone.classList.contains("course_disable")) advance("已完成");
           return true;
         }
         // 3) 还有小题没答：先记一次进度，再让 AI 补一题
