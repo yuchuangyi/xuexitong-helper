@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.11
+// @version      0.3.12
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -7309,6 +7309,8 @@
       /* ignore */
     }
   };
+  // 兜底模板：当前课程实测值；在 /point/ 页打开一次后会被 GM 里的实际值覆盖
+  const DEFAULT_POINT_TEMPLATE = { paperId: "477875432", tail: "275251", classId: "3588739" };
   const getPointTemplate = () => {
     try {
       const raw = _GM_getValue(ZHS_POINT_TEMPLATE_KEY, "");
@@ -7317,7 +7319,7 @@
     } catch (error) {
       /* ignore */
     }
-    return null;
+    return DEFAULT_POINT_TEMPLATE;
   };
   const buildPointUrl = (route, template) => {
     if (!route || !template) return "";
@@ -7636,7 +7638,48 @@
         return true;
       });
       if (!next) {
-        if (points.every((point) => zsAiStudyPointDone(point))) return "done";
+        if (points.every((point) => zsAiStudyPointDone(point))) {
+          // 必学资源全部完成 → 转入掌握度刷题流程
+          const state = getMasteryState();
+          const currentPoint = points[currentIndex];
+          const currentName = (currentPoint && zsAiStudyPointName(currentPoint)) || "当前知识点";
+          const route = zsAiParseRoute();
+          const template = getPointTemplate();
+          const nodeKey = (route && route.nodeUid) || currentName;
+          const mastery = zsAiGetMastery();
+          const tried = Number(state.tried[nodeKey] || 0);
+          if (mastery !== null && mastery < 100 && template && route && tried < 2) {
+            state.tried[nodeKey] = tried + 1;
+            state.pending = nodeKey;
+            saveMasteryState(state);
+            logStore.addLog(
+              `${currentName} 掌握度 ${mastery}%，跳转知识点详情刷题（第 ${tried + 1} 次）`,
+              "warning"
+            );
+            location.href = buildPointUrl(route, template);
+            return true;
+          }
+          if (!Array.isArray(state.processed)) state.processed = [];
+          const masteryDesc = mastery === null ? "未知" : mastery + "%";
+          if (state.processed.indexOf(currentName) === -1) {
+            state.processed.push(currentName);
+            saveMasteryState(state);
+            logStore.addLog(`${currentName} 掌握度 ${masteryDesc}，标记为已处理`, "primary");
+          }
+          // 找下一个还没检查过掌握度的知识点
+          const pendingPoint = points.find((point) => {
+            const pointName = zsAiStudyPointName(point);
+            return pointName && state.processed.indexOf(pointName) === -1;
+          });
+          if (pendingPoint) {
+            const pendingName = zsAiStudyPointName(pendingPoint) || "未命名知识点";
+            enteredPoints.set(pendingName, Date.now());
+            zsAiFireClick(zsAiClickable(pendingPoint));
+            logStore.addLog(`切换到下一个知识点检查掌握度：${pendingName}`, "primary");
+            return true;
+          }
+          return "done";
+        }
         return blocked ? false : "done";
       }
       const mastery = zsAiGetMastery();
