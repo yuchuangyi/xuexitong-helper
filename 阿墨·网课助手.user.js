@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.20
+// @version      0.3.21
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8177,6 +8177,7 @@
       // 客观题的作答只能提交一次，交过的条目记下来别重复点
       submitted: /* @__PURE__ */ new Set(),
       aiFailed: /* @__PURE__ */ new Set(),
+      stuck: /* @__PURE__ */ new Set(),
       keyTriedFor: "",
       lastPartialFingerprint: "",
       round: 1,
@@ -8351,6 +8352,9 @@
         }
         if (!autoAnswer()) return false;
         const aiResult = await answerOneByAI(item);
+        // AI 也没辙（没有选择题可答 / 没有 API Key / 接口报错）：记成卡住，
+        // 让 tick 走短停留，否则主观题会把「最长停留」耗满
+        if (!aiResult) state.stuck.add(state.id);
         return !!aiResult;
       } catch (error) {
         logStore.addLog("答题异常：" + ((error && error.message) || error), "danger");
@@ -8447,7 +8451,11 @@
           advance("需要 App");
           return;
         }
-        if (elapsed >= Math.max(needSeconds, maxDwell)) {
+        // 课件没给 Key、AI 也答不出来（没填 API Key 或报错）的题，同样别耗满最长停留
+        const aiGaveUp = Array.from(state.aiFailed).some((key) => key.indexOf(state.id + "##") === 0);
+        const stuck = aiGaveUp || state.stuck.has(state.id);
+        const stuckLimit = stuck ? SFLEP_UNSUPPORTED_DWELL_SECONDS : Math.max(needSeconds, maxDwell);
+        if (elapsed >= stuckLimit) {
           state.skipped.add(state.id);
           logStore.addLog(
             "「" + state.name + "」停留 " + elapsed + "s 仍未标记完成，先跳过（稍后回头再试）",
