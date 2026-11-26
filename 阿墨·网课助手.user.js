@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.8
+// @version      0.3.9
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -6377,10 +6377,22 @@
           this.addLog(`有 ${failed} 题作答失败，不自动提交，请核对后手动提交`, "danger");
           return;
         }
-        const progressMatch = (document.body.innerText || "").match(/答题进度[\s\S]{0,40}?(\d+)%/);
-        const progress = progressMatch ? parseInt(progressMatch[1], 10) : 0;
-        if (progress < 100) {
-          this.addLog(`答题进度仅 ${progress}%，未满 100%，不自动提交`, "warning");
+        await sleep(1);
+        const cardNodes = Array.prototype.slice.call(
+          document.querySelectorAll(".reviewS .el-tree .custom-tree-answer-normal"),
+          1
+        );
+        const totalCount = cardNodes.length;
+        const doneCount = cardNodes.filter((node) => {
+          const cls = node.className || "";
+          return /(^|\s)answer(\s|$)/.test(cls) && !/no-answer/.test(cls);
+        }).length;
+        const allDone = totalCount > 0 ? doneCount >= totalCount : (answered + skipped) > 0;
+        if (totalCount > 0) {
+          this.addLog(`答题卡 ${doneCount}/${totalCount} 已作答`, doneCount >= totalCount ? "success" : "warning");
+        }
+        if (!allDone) {
+          this.addLog("仍有题目未作答，不自动提交，请核对后手动提交", "warning");
           return;
         }
         this.addLog("全部题目已作答，3 秒后自动提交", "warning");
