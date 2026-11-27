@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.23
+// @version      0.3.24
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -7927,8 +7927,10 @@
   // 平台已经记完成的条目，留这么久让 savescoinfo 落库就够了，
   // 不用按「最少停留」空等 —— 230 个条目每条空等 60s 就是一整天
   const SFLEP_DONE_GRACE_SECONDS = 8;
-  // 录音/跟读类条目浏览器永远做不了，别按最长停留干等
-  const SFLEP_UNSUPPORTED_DWELL_SECONDS = 60;
+  // 录音/跟读类、以及课件没给 Key 又答不出的题：跳过要快，别耗时间
+  const SFLEP_UNSUPPORTED_DWELL_SECONDS = 20;
+  // 没有题目的纯听力/视频条目：给足时间让它听完自己变完成，还不变才跳
+  const SFLEP_SILENT_DWELL_SECONDS = 120;
   // 进度心跳间隔：面板里能直接看到跑得快不快
   const SFLEP_PROGRESS_LOG_MS = 600000;
   const sflepFrame = () => document.getElementById("contentFrame");
@@ -8480,7 +8482,15 @@
         // 课件没给 Key、AI 也答不出来（没填 API Key 或报错）的题，同样别耗满最长停留
         const aiGaveUp = Array.from(state.aiFailed).some((key) => key.indexOf(state.id + "##") === 0);
         const stuck = aiGaveUp || state.stuck.has(state.id);
-        const stuckLimit = stuck ? SFLEP_UNSUPPORTED_DWELL_SECONDS : Math.max(needSeconds, maxDwell);
+        // 没有题目可答（纯听力/视频）的条目单独给一个"听完再看"的窗口，
+        // 既不跟着最长停留干等，也不至于刚播两秒就跳走
+        const questionCount = innerDoc
+          ? innerDoc.querySelectorAll("et-item et-choice, et-item et-blank, et-item et-multi-blank").length
+          : 0;
+        const silentLimit = questionCount === 0 ? SFLEP_SILENT_DWELL_SECONDS : 0;
+        const stuckLimit = stuck
+          ? SFLEP_UNSUPPORTED_DWELL_SECONDS
+          : silentLimit || Math.max(needSeconds, maxDwell);
         if (elapsed >= stuckLimit) {
           state.skipped.add(state.id);
           logStore.addLog(
