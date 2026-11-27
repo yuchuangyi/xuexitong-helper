@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.24
+// @version      0.3.25
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8367,8 +8367,17 @@
           // 否则标签被降频时每条都要多等整整一分钟
           await sleep(3);
           const justDone = document.getElementById("liSCO_" + state.id);
-          if (justDone && justDone.classList.contains("course_disable")) advance("已完成");
-          return true;
+          if (justDone && justDone.classList.contains("course_disable")) {
+            advance("已完成");
+            return true;
+          }
+          // 答案交上去了、平台却没记完成（多半是音频没真播过，progress_measure 没过 1，
+          // 平台的 submit 守卫会静默失败）。这里绝对不能 return true ——
+          // 一旦返回 true，tick 每次都以为"处理过了"直接 return，永远走不到跳过逻辑，
+          // 整门课就卡死在这一条上。
+          state.stuck.add(state.id);
+          logStore.addLog("答案交了但平台没记完成，交给跳过逻辑处理", "warning");
+          return false;
         }
         // 3) 还有小题没答：先记一次进度，再让 AI 补一题
         if (filled.total && state.lastPartialFingerprint !== fingerprint) {
