@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.25
+// @version      0.3.26
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -7931,8 +7931,8 @@
   const SFLEP_UNSUPPORTED_DWELL_SECONDS = 20;
   // 没有题目的纯听力/视频条目：给足时间让它听完自己变完成，还不变才跳
   const SFLEP_SILENT_DWELL_SECONDS = 120;
-  // 进度心跳间隔：面板里能直接看到跑得快不快
-  const SFLEP_PROGRESS_LOG_MS = 600000;
+  // 进度心跳间隔：面板里能直接看到跑得快不快（每完成一条也会立即写一次快照）
+  const SFLEP_PROGRESS_LOG_MS = 120000;
   const sflepFrame = () => document.getElementById("contentFrame");
   const sflepFrameDoc = () => {
     try {
@@ -8251,6 +8251,18 @@
       }
       state.lastAdvanceAt = now;
       state.answered.clear();
+      // 每完成一条就写一次进度快照：外部监控读的是这个，
+      // 只靠 10 分钟心跳的话监控看到的一直是滞后数据，会误判"没动"
+      try {
+        const list = sflepCatalog();
+        const doneCount = list.filter((item) => item.done).length;
+        localStorage.setItem(
+          "amoSflepProgress",
+          JSON.stringify({ done: doneCount, total: list.length, at: Date.now(), current: target.name })
+        );
+      } catch (error) {
+        /* ignore */
+      }
       logStore.addLog(
         "切换条目：" + target.name + (reason ? "（" + reason + "）" : ""),
         reason === "超时" ? "warning" : "primary"
