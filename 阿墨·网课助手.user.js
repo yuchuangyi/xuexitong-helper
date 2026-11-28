@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.26
+// @version      0.3.27
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8112,6 +8112,29 @@
     });
     return { total, answered };
   };
+  // 所有小题是否都有内容（不管是 Key 填的还是 AI 填的）。
+  // 平台只认「每个交互都有作答」，所以提交判定要看这个，不能只看 Key 覆盖率
+  const sflepAllAnswered = (item) => {
+    if (!item) return false;
+    const choices = Array.from(item.querySelectorAll("et-choice")).filter((c) => c.querySelectorAll("li").length >= 2);
+    for (const choice of choices) {
+      const chosen = Array.from(choice.querySelectorAll("li.chosen"));
+      if (!chosen.length) return false;
+    }
+    let count = choices.length;
+    const blanks = Array.from(item.querySelectorAll("et-blank, et-multi-blank"));
+    for (const blank of blanks) {
+      const field = blank.querySelector(
+        "textarea.blank, input.blank, span.blank, [contenteditable], textarea, input"
+      );
+      if (!field) continue;
+      count += 1;
+      const editable = field.hasAttribute("contenteditable");
+      const value = editable ? sflepText(field.textContent) : sflepText(field.value);
+      if (!value) return false;
+    }
+    return count > 0;
+  };
   const sflepSubmitButton = () => {
     const doc = sflepFrameDoc();
     if (!doc) return null;
@@ -8279,7 +8302,65 @@
         return !options.some((li) => li.classList.contains("chosen"));
       });
       const choice = choices[0];
-      if (!choice) return "";
+      if (!choice) {
+        // 没有选择题可答：看还有没有「平台没给答案、且还空着」的填空（多为开放式问答）
+        const pending = [];
+        Array.from(item.querySelectorAll("et-blank, et-multi-blank")).forEach((blank) => {
+          if (blank.querySelector(".key")) return;
+          const field = blank.querySelector(
+            "textarea.blank, input.blank, span.blank, [contenteditable], textarea, input"
+          );
+          if (!field) return;
+          const editable = field.hasAttribute("contenteditable");
+          const current = editable ? sflepText(field.textContent) : sflepText(field.value);
+          if (current) return;
+          pending.push({ field, editable });
+        });
+        if (!pending.length) return "";
+        const blankPrint = state.id + "##blank##" + pending.length + "##" + sflepText(item.textContent).slice(0, 50);
+        if (state.aiFailed.has(blankPrint)) return "";
+        const dirNode = item.querySelector("et-direction");
+        const dir = sflepText(dirNode ? dirNode.textContent : "");
+        const bodyText = sflepText(item.textContent).slice(0, 800);
+        const blankQuestion = {
+          type: "填空题",
+          title:
+            (dir ? "题目说明：" + dir + "\n" : "") +
+            "原文/上下文：" + bodyText + "\n" +
+            "请为上述材料里 " + pending.length + " 个空白各写一句简短英文作答（贴合上下文、像学生的口吻，不要留空），按顺序给出 " + pending.length + " 条。",
+          optionsText: [],
+          answer: [],
+          workType: "",
+          refer: ""
+        };
+        const blankData = await getAnswer(blankQuestion);
+        if (!blankData || blankData.code !== 200) {
+          state.aiFailed.add(blankPrint);
+          logStore.addLog("开放题 AI 失败：" + ((blankData && blankData.msg) || "未知错误"), "danger");
+          return "";
+        }
+        const blankAnswers = (blankData.data && blankData.data.answer) || [];
+        let filledCount = 0;
+        pending.forEach((item2, index) => {
+          const text = String(blankAnswers[index] != null ? blankAnswers[index] : "").trim();
+          if (!text) return;
+          const win = (item2.field.ownerDocument && item2.field.ownerDocument.defaultView) || window;
+          item2.field.focus();
+          if (item2.editable) item2.field.textContent = text;
+          else item2.field.value = text;
+          item2.field.dispatchEvent(new win.Event("input", { bubbles: true }));
+          item2.field.dispatchEvent(new win.Event("change", { bubbles: true }));
+          item2.field.blur();
+          filledCount += 1;
+        });
+        if (!filledCount) {
+          state.aiFailed.add(blankPrint);
+          return "";
+        }
+        questionStore.addQuestion(blankQuestion);
+        logStore.addLog("AI 填了 " + filledCount + " 个开放空", "success");
+        return "answered";
+      }
       const options = Array.from(choice.querySelectorAll("li"));
       const optionsText = options.map((li) => sflepText(li.textContent));
       const stemNode = item.querySelector("et-stem") || item.querySelector("et-task-title");
@@ -8359,10 +8440,11 @@
         }
         // 2) 按 Key 作答
         const filled = sflepFillFromKey(item);
-        if (filled.total && filled.answered >= filled.total) {
+        const allAnswered = sflepAllAnswered(item);
+        if (allAnswered) {
           if (!state.answered.has(fingerprint)) {
             state.answered.add(fingerprint);
-            logStore.addLog("按课件 Key 作答完成：" + filled.total + " 小题", "success");
+            logStore.addLog("作答完成：" + filled.total + " 小题已有内容，准备提交", "success");
           }
           if (!autoSubmit()) return false;
           if (state.submitted.has(state.id)) return false;
