@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.27
+// @version      0.3.28
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -8211,6 +8211,8 @@
       submitted: /* @__PURE__ */ new Set(),
       aiFailed: /* @__PURE__ */ new Set(),
       stuck: /* @__PURE__ */ new Set(),
+      recStarted: /* @__PURE__ */ new Set(),
+      mediaWaitLogged: /* @__PURE__ */ new Set(),
       keyTriedFor: "",
       lastPartialFingerprint: "",
       round: 1,
@@ -8404,7 +8406,7 @@
       logStore.addLog("AI 作答：" + picked, "success");
       return "answered";
     };
-    const answerOnce = async () => {
+    const answerOnce = async (mediaPending) => {
       if (busy) return false;
       let item = sflepQuestionRoot();
       if (!item) return false;
@@ -8445,6 +8447,14 @@
           if (!state.answered.has(fingerprint)) {
             state.answered.add(fingerprint);
             logStore.addLog("作答完成：" + filled.total + " 小题已有内容，准备提交", "success");
+          }
+          // 音视频还没播完就先等着：平台要求播完才认完成，提前交等于白交
+          if (mediaPending) {
+            if (!state.mediaWaitLogged.has(state.id)) {
+              state.mediaWaitLogged.add(state.id);
+              logStore.addLog("音视频还没播完，等播完再提交", "primary");
+            }
+            return true;
           }
           if (!autoSubmit()) return false;
           if (state.submitted.has(state.id)) return false;
@@ -8542,8 +8552,13 @@
         // 否则会对着上一节的 DOM 再交一次答案（平台按答题次数计分，重复提交很脏）
         if (state.lastAdvanceAt && Date.now() - state.lastAdvanceAt < SFLEP_ADVANCE_COOLDOWN_MS) return;
         if (autoMedia()) sflepPlayMedia(mediaRate());
+        // 带音视频的条目，平台要「播完」才认完成 —— 播完之前不许提交，也不许按卡住跳过。
+        // 实测：录音题只要整段听完就行，视频题同理，跳着交会留下无效提交。
+        const gateDoc = sflepFrameDoc();
+        const gateMedia = gateDoc ? Array.from(gateDoc.querySelectorAll("audio, video")).filter((m) => m.duration > 1) : [];
+        const mediaPending = gateMedia.some((m) => !m.ended && m.currentTime < m.duration - 1);
         if (autoAnswer()) {
-          const handled = await answerOnce();
+          const handled = await answerOnce(mediaPending);
           if (handled) return;
         }
         const required = sflepRequiredSeconds();
@@ -8574,17 +8589,56 @@
           }
           return;
         }
-        // 录音/跟读题：浏览器做不了，攒一小段时长就跳过，别按最长停留干等
+        // 录音/跟读题：实测平台只认「整段听完」，不校验录音内容。
+        // 所以先把整段播完，播完直接提交，不需要真的有麦克风输入。
         const innerDoc = sflepFrameDoc();
-        if (innerDoc && innerDoc.querySelector("et-recorder, et-follow-me, et-talk") && elapsed >= SFLEP_UNSUPPORTED_DWELL_SECONDS) {
-          state.skipped.add(state.id);
-          logStore.addLog("「" + state.name + "」是录音/跟读题，浏览器完成不了，先跳过", "warning");
-          advance("需要 App");
+        if (innerDoc && innerDoc.querySelector("et-recorder, et-follow-me, et-talk")) {
+          const recMedia = innerDoc.querySelector("audio, video");
+          if (!state.recStarted.has(state.id)) {
+            const playAll = Array.from(innerDoc.querySelectorAll("et-button")).find(
+              (e) =>
+                String(e.getAttribute("action") || "").indexOf("playAllBtnHandle") >= 0 ||
+                /^all$/i.test(sflepText(e.textContent))
+            ) || Array.from(innerDoc.querySelectorAll("et-button")).find(
+              (e) => String(e.getAttribute("action") || "").indexOf("playBtnHandle") >= 0
+            );
+            state.recStarted.add(state.id);
+            if (playAll) {
+              const el = playAll.querySelector("button") || playAll;
+              ["mousedown", "mouseup", "click"].forEach((type) => {
+                el.dispatchEvent(new ((el.ownerDocument.defaultView || window).MouseEvent)(type, { bubbles: true, cancelable: true }));
+              });
+              logStore.addLog("「" + state.name + "」录音题：开始播放整段，听完再提交", "primary");
+            } else {
+              logStore.addLog("「" + state.name + "」录音题：没找到播放按钮", "warning");
+            }
+            return;
+          }
+          const recEnded = !recMedia || recMedia.ended || (recMedia.duration && recMedia.currentTime >= recMedia.duration - 1);
+          if (!recEnded && elapsed < SFLEP_SILENT_DWELL_SECONDS + 60) return;
+          if (!recEnded) {
+            state.skipped.add(state.id);
+            logStore.addLog("「" + state.name + "」录音题：播放超时，先跳过", "warning");
+            advance("播放超时");
+            return;
+          }
+          if (!state.submitted.has(state.id)) {
+            const recSubmit = sflepSubmitButton();
+            if (recSubmit) {
+              state.submitted.add(state.id);
+              const el = recSubmit.querySelector("button") || recSubmit;
+              ["mousedown", "mouseup", "click"].forEach((type) => {
+                el.dispatchEvent(new ((el.ownerDocument.defaultView || window).MouseEvent)(type, { bubbles: true, cancelable: true }));
+              });
+              logStore.addLog("「" + state.name + "」整段听完，已提交", "success");
+              setTimeout(() => sflepConfirmSubmit(), 1500);
+            }
+          }
           return;
         }
         // 课件没给 Key、AI 也答不出来（没填 API Key 或报错）的题，同样别耗满最长停留
         const aiGaveUp = Array.from(state.aiFailed).some((key) => key.indexOf(state.id + "##") === 0);
-        const stuck = aiGaveUp || state.stuck.has(state.id);
+        const stuck = (aiGaveUp || state.stuck.has(state.id)) && !mediaPending;
         // 没有题目可答（纯听力/视频）的条目单独给一个"听完再看"的窗口，
         // 既不跟着最长停留干等，也不至于刚播两秒就跳走
         const questionCount = innerDoc
