@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         阿墨·网课助手
 // @namespace    amo.netcourse
-// @version      0.3.28
+// @version      0.3.29
 // @updateURL    https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @downloadURL  https://raw.githubusercontent.com/yuchuangyi/xuexitong-helper/main/%E9%98%BF%E5%A2%A8%C2%B7%E7%BD%91%E8%AF%BE%E5%8A%A9%E6%89%8B.user.js
 // @author       阿墨
@@ -402,6 +402,17 @@
                 value: true,
                 type: "boolean"
               }]
+            }]
+          },
+          mse: {
+            name: "MSE 微课助手",
+            parts: [{
+              name: "任务点设置",
+              params: [
+                { name: "自动补学习时长", value: true, type: "boolean" },
+                { name: "自动作答并提交练习", value: true, type: "boolean" },
+                { name: "提交间隔，单位秒", value: 2, type: "number", min: 0, max: 60, step: 1 }
+              ]
             }]
           },
           unknown: {
@@ -8022,10 +8033,8 @@
     doc.querySelectorAll("audio, video").forEach((media) => {
       try {
         if (!media.muted) media.muted = true;
-        const target = Number(rate);
-        if (Number.isFinite(target) && target > 0 && Math.abs(Number(media.playbackRate) - target) > 0.01) {
-          media.playbackRate = target;
-        }
+        // 不要改 playbackRate：课件播放器收到 ratechange 会重新初始化，
+        // 表现为 currentTime 被反复清零，永远播不完（实测过）
         if (media.paused && !media.ended) {
           const played = media.play();
           if (played && typeof played.catch === "function") played.catch(() => {});
@@ -8213,6 +8222,7 @@
       stuck: /* @__PURE__ */ new Set(),
       recStarted: /* @__PURE__ */ new Set(),
       mediaWaitLogged: /* @__PURE__ */ new Set(),
+      mediaKicked: /* @__PURE__ */ new Set(),
       keyTriedFor: "",
       lastPartialFingerprint: "",
       round: 1,
@@ -8555,8 +8565,33 @@
         // 带音视频的条目，平台要「播完」才认完成 —— 播完之前不许提交，也不许按卡住跳过。
         // 实测：录音题只要整段听完就行，视频题同理，跳着交会留下无效提交。
         const gateDoc = sflepFrameDoc();
-        const gateMedia = gateDoc ? Array.from(gateDoc.querySelectorAll("audio, video")).filter((m) => m.duration > 1) : [];
-        const mediaPending = gateMedia.some((m) => !m.ended && m.currentTime < m.duration - 1);
+        const gateAll = gateDoc ? Array.from(gateDoc.querySelectorAll("audio, video")).filter((m) => m.duration > 1) : [];
+        // 一个条目里可能有好几段音视频（不同子节）。同时播会互相顶掉、被播放器反复清零，
+        // 所以只推「当前可见」的那一段，其余等轮到它所在子节再说。
+        const gateMedia = gateAll.filter((m) => m.offsetParent !== null);
+        const activeMedia = gateMedia.length ? gateMedia : gateAll.slice(0, 1);
+        // 只在进入本条后「推一次」播放。每轮都调 play() 会和课件/其它脚本互相打断，
+        // 表现为 currentTime 被反复清零（实测：单次调用稳定推进）
+        if (activeMedia.length && !state.mediaKicked.has(state.id)) {
+          state.mediaKicked.add(state.id);
+          activeMedia.forEach((m) => {
+            if (m.ended) return;
+            try {
+              m.muted = true;
+              // 直接跳到 95%：平台按 ended / 接近尾声判定「听完了」，
+              // 不跳的话每条视频要真等 2~3 分钟，剩下的条目根本跑不完
+              if (m.duration > 4) {
+                const target = Math.max(0, m.duration * 0.95);
+                if (m.currentTime < target) m.currentTime = target;
+              }
+              const p = m.play();
+              if (p && p.catch) p.catch(() => {});
+            } catch (error) {
+              /* ignore */
+            }
+          });
+        }
+        const mediaPending = activeMedia.some((m) => !m.ended && m.currentTime < m.duration - 1);
         if (autoAnswer()) {
           const handled = await answerOnce(mediaPending);
           if (handled) return;
@@ -8671,6 +8706,402 @@
   };
   /* ================= WE Learn（welearn.sflep.com）适配 · 结束 ================= */
 
+  // ================= MSE 微课平台（microlesson.rcgtjy.com）=================
+  // 任务点 = 学习时长 + 必做练习：
+  //   学时  POST /Adm/UserLearingLog/Create        （服务端只累加 Seconds）
+  //   题目  POST /Adm/CourseStruct/SubjectReply
+  //   交卷  POST /Adm/CourseStructReply/SubmitAll  （status: Examing 草稿 / Examed 交卷）
+  // 交卷不可重做（IsAllowedRepeatAnswer=0），所以先草稿 → 回读校验 Value 非空 → 再正式提交。
+  const MSE_TREE = "/Adm/CourseStruct/Tree";
+  const MSE_SUBJECT = "/Adm/CourseStruct/SubjectReply";
+  const MSE_SUBMIT = "/Adm/CourseStructReply/SubmitAll";
+  const MSE_LOG = "/Adm/UserLearingLog/Create";
+  const MSE_HEADERS = {
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "X-Requested-With": "XMLHttpRequest"
+  };
+  const mseUrl = (id, classId) => `/Adm/CourseStruct/StudentDetail?courseStructId=${id}&classId=${classId}&menuGroup=CourseStudy&mseShell=1&mseSection=course`;
+  const mseSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const mseFetch = (url, init) => (_unsafeWindow && _unsafeWindow.fetch ? _unsafeWindow.fetch(url, init) : fetch(url, init));
+  const msePost = async (url, body) => {
+    try {
+      const res = await mseFetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: MSE_HEADERS,
+        body: typeof body === "string" ? body : new URLSearchParams(body).toString()
+      });
+      const text = await res.text();
+      try { return JSON.parse(text); } catch (e) { return { Type: "Error", Content: text.slice(0, 120) }; }
+    } catch (e) {
+      return { Type: "Error", Content: e && e.message };
+    }
+  };
+  const mseParam = (platformParams, part, name, fallback) => {
+    const ps = ((platformParams.parts || []).find((x) => x.name === part) || {}).params || [];
+    const hit = ps.find((x) => x.name === name);
+    return hit === void 0 ? fallback : hit.value;
+  };
+  const mseTimeDone = (n) => /学习时长完成 100%|已达到学习要求/.test(n.hint || "");
+  const mseSubjDone = (n) => {
+    if (!n.subjects) return true;
+    if (/已达到学习要求/.test(n.hint || "")) return true;
+    const m = /必做练习已提交\s*(\d+)\s*\/\s*(\d+)\s*节/.exec(n.hint || "");
+    return !!m && m[1] === m[2];
+  };
+  // 分批问模型，空返回重试
+  const mseAsk = (deepseek, system, user, maxTokens) => new Promise((resolve) => {
+    const payload = {
+      model: deepseek.model || "deepseek-flash",
+      messages: [{ role: "system", content: system }, { role: "user", content: user }],
+      thinking: { type: "disabled" },
+      temperature: 0,
+      max_tokens: maxTokens || 2500,
+      response_format: { type: "json_object" }
+    };
+    _GM_xmlhttpRequest({
+      method: "POST",
+      url: (deepseek.baseUrl || "https://api.deepseek.com") + "/chat/completions",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + (deepseek.apiKey || "") },
+      data: JSON.stringify(payload),
+      timeout: 60000,
+      onload: (res) => {
+        try {
+          const j = JSON.parse(res.responseText);
+          resolve((j.choices && j.choices[0] && j.choices[0].message.content) || "");
+        } catch (e) { resolve(""); }
+      },
+      onerror: () => resolve(""),
+      ontimeout: () => resolve("")
+    });
+  });
+  const mseParse = (content, wanted) => {
+    if (!content || !String(content).trim()) return null;
+    let parsed = null;
+    try { parsed = JSON.parse(content); } catch (e) {
+      const m = /\{[\s\S]*\}/.exec(content);
+      try { parsed = m ? JSON.parse(m[0]) : null; } catch (e2) { parsed = null; }
+    }
+    if (!parsed) return null;
+    const ans = parsed.answers || parsed;
+    const hit = wanted.filter((id) => String(ans[id] == null ? "" : ans[id]).trim() !== "").length;
+    return hit ? ans : null;
+  };
+  // 把一组练习序列化成带 {{题目ID}} 标记的纯文本，交给模型
+  const mseSerialize = (su) => {
+    const clone = su.cloneNode(true);
+    const kill = (n) => { if (n.parentNode) n.parentNode.removeChild(n); };
+    clone.querySelectorAll("style,script,link").forEach(kill);
+    clone.querySelectorAll(".ke-toolbar,.btn-icon,.btn_removeAudio,.btn,.subject-tools,.answer-ref,.analysis,[class*='btn_'],[class*='assess']").forEach(kill);
+    clone.querySelectorAll("iframe.ke-edit-iframe").forEach((f) => {
+      const box = f.closest(".question-box");
+      const sp = document.createElement("span");
+      sp.textContent = "{{" + (box && box.getAttribute("questionid")) + "}}";
+      (f.closest(".ke-container") || f).replaceWith(sp);
+    });
+    clone.querySelectorAll(".question-box").forEach((box) => {
+      const qid = box.getAttribute("questionid");
+      const qtype = box.getAttribute("qtype");
+      if (qtype === "fill" || qtype === "fillObj") {
+        if (box.tagName === "INPUT") {
+          const sp = document.createElement("span");
+          sp.textContent = "{{" + qid + "}}";
+          box.replaceWith(sp);
+          return;
+        }
+        box.querySelectorAll("input.answer_q,input[type=text],input:not([type]),textarea").forEach((inp) => {
+          const sp = document.createElement("span");
+          sp.textContent = "{{" + (inp.getAttribute("questionid") || qid) + "}}";
+          inp.replaceWith(sp);
+        });
+      }
+      if (qtype === "line") {
+        const sp2 = document.createElement("span");
+        sp2.textContent = "{{" + qid + "}}" + (box.textContent || "").replace(/\s+/g, " ").trim();
+        box.replaceWith(sp2);
+      }
+    });
+    clone.querySelectorAll("input[type=radio],input[type=checkbox]").forEach(kill);
+    return (clone.innerText || clone.textContent || "")
+      .replace(/删除音频|AI 自评记录|开始 AI 自评|参考答案：|本题解析：|批改结果：|收起/g, " ")
+      .replace(/\s+/g, " ")
+      .slice(0, 4500);
+  };
+  const mseRuleOf = (qtype) => qtype === "single" ? "单选，返回大写字母"
+    : qtype === "multi" ? "多选，返回字母用逗号分隔"
+      : qtype === "bit" ? "判断，正确返回 T，错误返回 F"
+        : qtype === "line" ? "连线匹配，返回右侧字母"
+          : qtype === "shortAnswer" ? "英文作答正文" : "填空，返回应填词或短语";
+  const mseApply = (box, qtype, answer) => {
+    const ans = String(answer == null ? "" : answer).trim();
+    if (!ans) return false;
+    if (qtype === "bit") {
+      const isT = /^(T|True|正确|对|√)/i.test(ans);
+      const rb = box.querySelector('input[type=radio][value="' + (isT ? "1" : "0") + '"]') || box.querySelector("input[type=radio]");
+      if (rb) { rb.click(); return true; }
+      return false;
+    }
+    if (qtype === "single") {
+      const letter = (ans.match(/[A-Za-z]/) || [])[0];
+      if (!letter) return false;
+      const radio = box.querySelector('input[type=radio][value="' + letter.toUpperCase() + '"]');
+      if (radio) { radio.click(); return true; }
+      return false;
+    }
+    if (qtype === "multi") {
+      const letters = (ans.toUpperCase().match(/[A-Z]/g) || []);
+      let hit = 0;
+      letters.forEach((L) => {
+        const cb = box.querySelector('input[type=checkbox][value="' + L + '"]');
+        if (cb) { if (!cb.checked) cb.click(); hit++; }
+      });
+      return letters.length > 0 && hit === letters.length;
+    }
+    if (qtype === "line") {
+      const L = (ans.match(/[A-Z]/) || [])[0];
+      if (!L) return false;
+      const rights = Array.from(box.closest(".subject_item").querySelectorAll(".lineItem.right-item"));
+      const right = rights.find((r) => {
+        const m = /^\s*([A-Z])[.、]/.exec(r.textContent || "");
+        return m && m[1] === L;
+      });
+      if (!right) return false;
+      box.click();
+      right.click();
+      return true;
+    }
+    if (qtype === "fill" || qtype === "fillObj") {
+      const inp = box.tagName === "INPUT" ? box : box.querySelector("input.answer_q,input[type=text],input:not([type]),textarea");
+      if (!inp) return false;
+      inp.value = ans;
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+      inp.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    const ifr = box.querySelector("iframe.ke-edit-iframe");
+    if (!ifr) return false;
+    const html = /<[a-z][\s\S]*>/i.test(ans) ? ans : "<p>" + ans.replace(/&/g, "&amp;") + "</p>";
+    let wrote = false;
+    // 页面里的 KindEditor 实例常常已失效（iframe 不在文档里），直接写 iframe 正文最稳
+    try {
+      const doc = ifr.contentDocument;
+      if (doc && doc.body) { doc.body.innerHTML = html; wrote = true; }
+    } catch (e) { }
+    try {
+      const inst = (_unsafeWindow.KindEditor && _unsafeWindow.KindEditor.instances) || {};
+      Object.keys(inst).forEach((k) => {
+        if (inst[k].iframe && inst[k].iframe[0] === ifr) { inst[k].html(html); wrote = true; }
+      });
+    } catch (e) { }
+    return wrote;
+  };
+  const mseBuildModels = () => {
+    const models = [];
+    document.querySelectorAll(".subject_item").forEach((su) => {
+      const sid = su.getAttribute("subjectid");
+      su.querySelectorAll(".question-box[questionid]").forEach((box) => {
+        const qid = box.getAttribute("questionid");
+        const qtype = box.getAttribute("qtype");
+        let value = null;
+        if (qtype === "fill" || qtype === "fillObj") {
+          const inp = box.tagName === "INPUT" ? box : box.querySelector("input.answer_q,input[type=text],input:not([type]),textarea");
+          value = inp && inp.value ? inp.value.trim() : null;
+        } else if (qtype === "single" || qtype === "bit") {
+          const r = box.querySelector("input[type=radio]:checked");
+          value = r ? r.value : null;
+        } else if (qtype === "multi") {
+          const cs = Array.from(box.querySelectorAll("input[type=checkbox]:checked")).map((c) => c.value);
+          value = cs.length ? cs.join(",") : null;
+        } else if (qtype === "line") {
+          value = box.getAttribute("data-amo-match") || null;
+        } else {
+          const ifr = box.querySelector("iframe.ke-edit-iframe");
+          try {
+            const html = ifr && ifr.contentDocument && ifr.contentDocument.body ? ifr.contentDocument.body.innerHTML : "";
+            if (html && html.replace(/<br\s*\/?>|&nbsp;/g, "").replace(/<[^>]+>/g, "").trim()) value = html;
+          } catch (e) { }
+        }
+        if (value != null && value !== "") models.push({ sid: sid, qid: qid, value: value });
+      });
+    });
+    return models;
+  };
+  const useMseLogic = async () => {
+    const logStore = useLogStore();
+    const configStore = useConfigStore();
+    const pp = configStore.platformParams.mse;
+    const doTime = mseParam(pp, "任务点设置", "自动补学习时长", true);
+    const doSubject = mseParam(pp, "任务点设置", "自动作答并提交练习", true);
+    const gap = Math.max(0, Number(mseParam(pp, "任务点设置", "提交间隔，单位秒", 2)) || 0);
+    const GUARD_KEY = "amoMseAutoGuard";
+    let guard = {};
+    try { guard = JSON.parse(sessionStorage.getItem(GUARD_KEY) || "{}"); } catch (e) { guard = {}; }
+    const saveGuard = () => { try { sessionStorage.setItem(GUARD_KEY, JSON.stringify(guard)); } catch (e) { } };
+    if (guard.running && Date.now() - (guard.at || 0) < 120000) {
+      logStore.addLog("MSE：上一轮还在跑，跳过重复触发", "warning");
+      return;
+    }
+    guard.running = true; guard.at = Date.now(); saveGuard();
+    try {
+      const appInfo = _unsafeWindow.appInfo || {};
+      const classId = (appInfo.class && appInfo.class.Id) || 7507;
+      logStore.addLog("MSE：读取课程目录", "primary");
+      const raw = await msePost(MSE_TREE, { classId: classId, courseId: (appInfo.class && appInfo.class.CourseId) || 2514 });
+      const points = [];
+      const walk = (n, path) => {
+        const p = (path ? path + "/" : "") + n.Name;
+        if (n.nodeType === "point") {
+          points.push({
+            id: String(n.Id), name: n.Name, path: p,
+            minutes: +n.StudyMinutes || 10,
+            subjects: +n.SubjectCount || 0,
+            hint: n.ProgressHint || ""
+          });
+        }
+        (n.children || []).forEach((c) => walk(c, p));
+      };
+      (raw || []).forEach((n) => walk(n, ""));
+      const done = points.filter((n) => mseTimeDone(n) && mseSubjDone(n)).length;
+      logStore.addLog(`MSE：共 ${points.length} 个任务点，已完成 ${done} 个`, "primary");
+      if (doTime) {
+        for (const n of points.filter((x) => !mseTimeDone(x))) {
+          const now = new Date();
+          const pad = (v) => String(v).padStart(2, "0");
+          const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+          const r = await msePost(MSE_LOG, {
+            UserId: (appInfo.loginUser && appInfo.loginUser.Id) || "",
+            ClassId: classId,
+            CourseStructId: n.id,
+            LastStartTime: stamp,
+            CurrentNum: "0",
+            Seconds: String(n.minutes * 60)
+          });
+          logStore.addLog(`MSE：补学时 ${n.name}（${n.minutes} 分钟）→ ${r && r.Type}`, r && r.Type === "Success" ? "success" : "danger");
+          await mseSleep(300);
+        }
+      }
+      if (!doSubject) {
+        logStore.addLog("MSE：已关闭自动作答", "warning");
+        return;
+      }
+      const todo = points.filter((n) => n.subjects > 0 && !mseSubjDone(n));
+      if (!todo.length) {
+        logStore.addLog("MSE：所有必做练习已提交，任务点完成", "success");
+        return;
+      }
+      const curId = new URLSearchParams(location.search).get("courseStructId");
+      const target = todo.find((n) => n.id === curId) || todo[0];
+      if (!curId || String(curId) !== target.id) {
+        logStore.addLog(`MSE：跳转到 ${target.path}`, "primary");
+        location.href = mseUrl(target.id, classId);
+        return;
+      }
+      // 打开「课堂练习」面板
+      for (let i = 0; i < 40 && !document.querySelector(".subject_item"); i++) {
+        const tab = Array.from(document.querySelectorAll("a")).find((a) =>
+          /课堂练习/.test(a.textContent || "") && /^#tab/.test(a.getAttribute("href") || "") && a.getClientRects().length
+        );
+        if (tab) { try { tab.click(); } catch (e) { } }
+        await mseSleep(700);
+      }
+      const subjects = Array.from(document.querySelectorAll(".subject_item"));
+      if (!subjects.length) {
+        logStore.addLog(`MSE：${target.name} 没有取到题目，先跳过`, "danger");
+        return;
+      }
+      logStore.addLog(`MSE：${target.path} 共 ${subjects.length} 组练习，开始作答`, "primary");
+      const deepseek = configStore.deepseek || {};
+      if (!deepseek.apiKey) {
+        logStore.addLog("MSE：没有配置 DeepSeek API Key，停在作答前", "danger");
+        return;
+      }
+      let okCount = 0, badCount = 0;
+      for (const su of subjects) {
+        const boxes = Array.from(su.querySelectorAll(".question-box[questionid]"));
+        if (!boxes.length) continue;
+        const items = boxes.map((box) => ({ qid: String(box.getAttribute("questionid")), qtype: box.getAttribute("qtype") }));
+        const text = mseSerialize(su);
+        for (let i = 0; i < items.length; i += 10) {
+          const chunk = items.slice(i, i + 10);
+          const need = chunk.map((it) => it.qid + ":" + mseRuleOf(it.qtype));
+          let answers = null;
+          for (let attempt = 0; attempt < 2 && !answers; attempt++) {
+            const content = await mseAsk(deepseek,
+              '你是大学英语教材的答题引擎。输出 json：{"answers":{"题目ID":"答案"}}，不要解释。每个题目ID都要有值，不许留空；表格、反思、开放填写类没有标准答案，就按题目要求写出合理完整的英文内容。',
+              "待答题目(题目ID:要求)：" + need.join(" | ") + "\n\n练习正文：\n" + text);
+            answers = mseParse(content, chunk.map((c) => c.qid));
+            if (!answers) await mseSleep(1200);
+          }
+          if (!answers) { badCount += chunk.length; continue; }
+          chunk.forEach((it) => {
+            const box = boxes.find((b) => b.getAttribute("questionid") === it.qid);
+            if (box && mseApply(box, it.qtype, answers[it.qid])) okCount++;
+            else badCount++;
+          });
+          await mseSleep(300);
+        }
+      }
+      logStore.addLog(`MSE：作答完成 成功 ${okCount} 题，失败 ${badCount} 题`, badCount ? "warning" : "success");
+      const models = mseBuildModels();
+      const allQids = Array.from(document.querySelectorAll(".subject_item .question-box[questionid]")).map((b) => b.getAttribute("questionid"));
+      const lack = allQids.filter((q) => !models.some((m) => m.qid === q));
+      if (!models.length) { logStore.addLog("MSE：没有可提交的答案", "danger"); return; }
+      if (lack.length) {
+        logStore.addLog(`MSE：还有 ${lack.length} 题没答案（${lack.slice(0, 5).join(",")}），不交卷以免锁死`, "danger");
+        return;
+      }
+      // 拿到本节点的答卷 ID，避免重复建卷
+      try {
+        const pre = await msePost(MSE_SUBJECT, { courseStructId: target.id, classId: classId });
+        const hand = (pre || {}).courseStructHand || {};
+        if (hand.Id) { guard.handId = hand.Id; saveGuard(); }
+        if (hand.Status === "Examed") { logStore.addLog("MSE：该节点已交卷", "warning"); return; }
+      } catch (e) { }
+      const submit = (status) => {
+        const params = {};
+        models.forEach((m, i) => {
+          params[`models[${i}][SubjectId]`] = m.sid;
+          params[`models[${i}][QuestionId]`] = m.qid;
+          params[`models[${i}][Value]`] = m.value;
+        });
+        params.courseStructHandId = guard.handId || "";
+        params.courseStructId = String(target.id);
+        params.classId = String(classId);
+        params.status = status;
+        return msePost(MSE_SUBMIT, params);
+      };
+      const draft = await submit("Examing");
+      if (draft && draft.OtherInfo && draft.OtherInfo.CourseStructHandId) {
+        guard.handId = draft.OtherInfo.CourseStructHandId;
+        saveGuard();
+      }
+      await mseSleep(600);
+      const check = await msePost(MSE_SUBJECT, { courseStructId: target.id, classId: classId });
+      const hand2 = (check || {}).courseStructHand || {};
+      if (hand2.Id) { guard.handId = hand2.Id; saveGuard(); }
+      const saved = (hand2.CourseStructReplys || []).filter((r) => r.Value != null && String(r.Value).trim() !== "").length;
+      if (saved < models.length) {
+        logStore.addLog(`MSE：回读校验没过（已存 ${saved}/${models.length}），不交卷`, "danger");
+        return;
+      }
+      const fin = await submit("Examed");
+      const status = fin && fin.OtherInfo && fin.OtherInfo.Status;
+      logStore.addLog(`MSE：交卷 ${fin && fin.Type}，状态 ${status}`, fin && fin.Type === "Success" ? "success" : "danger");
+      if (fin && fin.Type === "Success") {
+        guard.running = false;
+        delete guard.handId;
+        saveGuard();
+        await mseSleep(1500);
+        location.reload();
+      }
+    } catch (e) {
+      logStore.addLog(`MSE：异常 ${e && e.message}`, "danger");
+    } finally {
+      guard.running = false; saveAuditFallback();
+      function saveAuditFallback() { try { sessionStorage.setItem(GUARD_KEY, JSON.stringify({ running: false, at: Date.now() })); } catch (e) { } }
+    }
+  };
+
   const DEFAULT_CARD_WIDTH = "310px";
   const ANSWER_CARD_WIDTH = "630px";
   const ANSWER_TAB_NAME = "1";
@@ -8692,6 +9123,7 @@
       logStore.addLog("请不要多个脚本同时使用，会有脚本冲突问题", "warning");
       logStore.addLog("如果脚本出现异常，请用谷歌、火狐等浏览器", "warning");
       const urlLogicPairs = [
+        { keyword: "/Adm/CourseStruct", logic: useMseLogic },
         { keyword: "/mycourse/studentstudy", logic: useCxChapterLogic },
         { keyword: "/mooc2/work/dowork", logic: useCxWorkLogic },
         { keyword: "/exam-ans/exam", logic: useCxExamLogic },
@@ -8979,6 +9411,7 @@
     __name: "App",
     setup(__props) {
       const platformMatchers = [
+        { keyword: "microlesson.rcgtjy.com", platformName: "mse" },
         { keyword: "welearn.sflep.com", platformName: "sflep" },
         { keyword: "ai-smart-course-student-pro", platformName: "zhsAi" },
         { keyword: "chaoxing", platformName: "cx" },
